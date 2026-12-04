@@ -9,9 +9,12 @@ export type Concept = {
   footprint: Feature<Polygon | MultiPolygon>
   footprintAreaM2: number
   floors: number
+  floorToFloorHeightM: number
+  conceptualHeightM: number
   grossFloorAreaM2: number
   siteCoveragePercent: number
   coverageRatio: number
+  footprintInsideEnvelope: boolean
   validation: {
     status: 'pass' | 'warning' | 'fail'
     checks: {
@@ -37,12 +40,14 @@ type ConceptTemplate = {
   floors: number
 }
 
+const FLOOR_TO_FLOOR_HEIGHT_M = 3.2
+
 const TEMPLATES: ConceptTemplate[] = [
   {
     id: 'courtyard-block',
     name: 'Courtyard Block',
     description:
-      'A compact residential arrangement with a broader footprint and moderate building height.',
+      'A mid-rise residential block with a broader footprint and a central open-air courtyard.',
     coverageRatio: 0.58,
     floors: 8,
   },
@@ -50,11 +55,39 @@ const TEMPLATES: ConceptTemplate[] = [
     id: 'slim-tower',
     name: 'Slim Tower',
     description:
-      'A smaller footprint with more vertical massing and additional open space around the building.',
+      'A slender residential tower with a smaller footprint and more open space around the building.',
     coverageRatio: 0.34,
     floors: 14,
   },
 ]
+
+function createContainedFootprint(
+  buildablePolygon: Feature<Polygon | MultiPolygon>,
+  coverageRatio: number,
+): Feature<Polygon | MultiPolygon> {
+  const origin = turf.centroid(buildablePolygon)
+
+  let scaleFactor = Math.sqrt(coverageRatio)
+
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const footprint = turf.transformScale(
+      buildablePolygon,
+      scaleFactor,
+      { origin: origin.geometry.coordinates },
+    ) as Feature<Polygon | MultiPolygon>
+
+    if (turf.booleanWithin(footprint, buildablePolygon)) {
+      return footprint
+    }
+
+    scaleFactor *= 0.88
+  }
+
+  return turf.feature(
+    buildablePolygon.geometry,
+    buildablePolygon.properties,
+  ) as Feature<Polygon | MultiPolygon>
+}
 
 export function generateConcepts(
   input: ConceptInput,
@@ -68,6 +101,8 @@ export function generateConcepts(
 
   if (
     !buildablePolygon ||
+    !Number.isFinite(buildableAreaM2) ||
+    !Number.isFinite(siteAreaM2) ||
     buildableAreaM2 <= 0 ||
     siteAreaM2 <= 0
   ) {
@@ -75,81 +110,74 @@ export function generateConcepts(
   }
 
   return TEMPLATES.map((template) => {
-    // Scale the buildable geometry to create a conceptual
-    // footprint. This is a massing approximation, not a
-    // construction-ready building footprint.
-    const scaleFactor = Math.sqrt(template.coverageRatio)
-
-    const footprint = turf.transformScale(
+    const footprint = createContainedFootprint(
       buildablePolygon,
-      scaleFactor,
-      { origin: 'centroid' },
-    ) as Feature<Polygon | MultiPolygon>
+      template.coverageRatio,
+    )
 
     const footprintAreaM2 = turf.area(footprint)
+    const footprintInsideEnvelope = turf.booleanWithin(
+      footprint,
+      buildablePolygon,
+    )
 
     const grossFloorAreaM2 =
       footprintAreaM2 * template.floors
 
+    const conceptualHeightM =
+      template.floors * FLOOR_TO_FLOOR_HEIGHT_M
+
     const siteCoveragePercent =
       (footprintAreaM2 / siteAreaM2) * 100
 
-    const checks: Concept['validation']['checks'] = []
-
-    checks.push({
-      name: 'Buildable footprint',
-      status:
-        footprintAreaM2 <= buildableAreaM2
-          ? 'pass'
-          : 'fail',
-      detail:
-        `${footprintAreaM2.toFixed(0)} m² footprint against ` +
-        `${buildableAreaM2.toFixed(0)} m² available envelope.`,
-    })
-
-    if (indicativeMaxGfaM2 !== null) {
-      checks.push({
-        name: 'Indicative GFA',
+    const checks: Concept['validation']['checks'] = [
+      {
+        name: 'Footprint area',
         status:
-          grossFloorAreaM2 <= indicativeMaxGfaM2
+          footprintAreaM2 <= buildableAreaM2
             ? 'pass'
             : 'fail',
         detail:
-          `${grossFloorAreaM2.toFixed(0)} m² proposed against ` +
-          `${indicativeMaxGfaM2.toFixed(0)} m² indicative GFA.`,
-      })
-    } else {
-      checks.push({
-        name: 'Indicative GFA',
+          `${footprintAreaM2.toFixed(0)} m² proposed footprint against ` +
+          `${buildableAreaM2.toFixed(0)} m² available buildable area.`,
+      },
+      {
+        name: 'Footprint containment',
+        status: footprintInsideEnvelope ? 'pass' : 'fail',
+        detail: footprintInsideEnvelope
+          ? 'The proposed footprint is contained within the calculated buildable envelope.'
+          : 'The proposed footprint extends outside the calculated buildable envelope.',
+      },
+      {
+        name: 'Draft-plan GFA reference',
         status: 'warning',
         detail:
-          'No complete, verified GFA limit is available for this site.',
-      })
-    }
-
-    checks.push({
-      name: 'Height compliance',
-      status: 'warning',
-      detail:
-        'Height limits have not yet been verified. Conceptual floor count is not legal approval.',
-    })
-
-    checks.push({
-      name: 'Planning compliance',
-      status: 'warning',
-      detail:
-        'Setbacks and zoning are based on scenario assumptions and draft GIS data.',
-    })
+          indicativeMaxGfaM2 === null
+            ? 'A verified legal GFA limit is unavailable for this site.'
+            : `${grossFloorAreaM2.toFixed(0)} m² proposed GFA compared with ${indicativeMaxGfaM2.toFixed(0)} m² draft-plan reference. This is not a verified legal limit.`,
+      },
+      {
+        name: 'Conceptual building height',
+        status: 'warning',
+        detail:
+          `${template.floors} conceptual floors at ` +
+          `${FLOOR_TO_FLOOR_HEIGHT_M.toFixed(1)} m per floor, ` +
+          `giving an estimated massing height of ${conceptualHeightM.toFixed(1)} m. ` +
+          'This is a visualisation assumption, not a verified legal height limit.',
+      },
+      {
+        name: 'Planning compliance',
+        status: 'warning',
+        detail:
+          'Applicable legal FAR, OSR, height and building-control requirements have not been fully verified. Setbacks remain scenario assumptions.',
+      },
+    ]
 
     const status = checks.some(
       (check) => check.status === 'fail',
     )
       ? 'fail'
-      : checks.some(
-          (check) => check.status === 'warning',
-        )
-        ? 'warning'
-        : 'pass'
+      : 'warning'
 
     return {
       id: template.id,
@@ -158,9 +186,12 @@ export function generateConcepts(
       footprint,
       footprintAreaM2,
       floors: template.floors,
+      floorToFloorHeightM: FLOOR_TO_FLOOR_HEIGHT_M,
+      conceptualHeightM,
       grossFloorAreaM2,
       siteCoveragePercent,
-      coverageRatio: template.coverageRatio,
+      coverageRatio: footprintAreaM2 / buildableAreaM2,
+      footprintInsideEnvelope,
       validation: {
         status,
         checks,

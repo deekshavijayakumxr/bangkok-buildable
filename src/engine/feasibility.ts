@@ -1,11 +1,12 @@
 
 import type {
   PlanLegalStatus,
+  RuleSource,
   ZoningRecord,
 } from './rules'
 
 // --------------------------------------------------
-// 1. INPUT TYPES
+// 1. INPUT AND OUTPUT TYPES
 // --------------------------------------------------
 
 export interface FeasibilityInput {
@@ -36,30 +37,33 @@ export interface FeasibilityResult {
   isCoverageComplete: boolean
   dataStatus: FeasibilityDataStatus
 
-  // Independent readiness for whole-site calculations.
+  // Data completeness is not legal verification.
   hasCompleteGfaData: boolean
   hasCompleteOsrData: boolean
 
-  // Whole-site estimates.
+  // Indicative capacity from available zoning data.
   theoreticalGfaM2: number | null
   indicativeOpenSpaceM2: number | null
 
-  // Partial estimates from zones with usable data.
   partialTheoreticalGfaM2: number | null
   partialIndicativeOpenSpaceM2: number | null
 
-  // Site area with usable data for each calculation.
   knownFarAreaM2: number
   knownFarCoveragePercent: number
   knownOsrAreaM2: number
   knownOsrCoveragePercent: number
 
-  // Area for which the corresponding calculation is unavailable.
   unquantifiedFarAreaM2: number
   unquantifiedOsrAreaM2: number
 
   hasDraftData: boolean
   hasUnknownLegalStatus: boolean
+
+  // Separate legal-capacity assessment.
+  hasVerifiedLegalGfaData: boolean
+  hasVerifiedLegalOsrData: boolean
+  legalTheoreticalGfaM2: number | null
+  legalIndicativeOpenSpaceM2: number | null
 
   zones: ZoneFeasibility[]
   warnings: string[]
@@ -113,6 +117,49 @@ function isValidOsr(zone: ZoningRecord): boolean {
   )
 }
 
+// A legal-capacity calculation requires an explicitly effective
+// plan and a traceable source with validity information.
+// Draft and unknown records can never qualify.
+function hasVerifiedEffectiveSource(
+  status: PlanLegalStatus,
+  source: RuleSource | null,
+): boolean {
+  if (
+    status !== 'effective' ||
+    source === null ||
+    !source.authority.trim() ||
+    !source.title.trim() ||
+    !source.sourceUrl?.trim() ||
+    !source.effectiveFrom ||
+    !source.checkedOn
+  ) {
+    return false
+  }
+
+  const effectiveFrom = Date.parse(source.effectiveFrom)
+  const checkedOn = Date.parse(source.checkedOn)
+
+  if (
+    !Number.isFinite(effectiveFrom) ||
+    !Number.isFinite(checkedOn)
+  ) {
+    return false
+  }
+
+  if (source.effectiveTo !== null) {
+    const effectiveTo = Date.parse(source.effectiveTo)
+
+    if (
+      !Number.isFinite(effectiveTo) ||
+      effectiveTo < Date.now()
+    ) {
+      return false
+    }
+  }
+
+  return effectiveFrom <= Date.now()
+}
+
 // --------------------------------------------------
 // 3. MAIN FEASIBILITY CALCULATION
 // --------------------------------------------------
@@ -141,7 +188,6 @@ export function calculateFeasibility(
 
       theoreticalGfaM2: null,
       indicativeOpenSpaceM2: null,
-
       partialTheoreticalGfaM2: null,
       partialIndicativeOpenSpaceM2: null,
 
@@ -156,10 +202,13 @@ export function calculateFeasibility(
       hasDraftData: false,
       hasUnknownLegalStatus: false,
 
+      hasVerifiedLegalGfaData: false,
+      hasVerifiedLegalOsrData: false,
+      legalTheoreticalGfaM2: null,
+      legalIndicativeOpenSpaceM2: null,
+
       zones: [],
-      warnings: [
-        'The site area must be a valid positive number.',
-      ],
+      warnings: ['The site area must be a valid positive number.'],
       calculationNotes: [],
     }
   }
@@ -180,7 +229,6 @@ export function calculateFeasibility(
 
       theoreticalGfaM2: null,
       indicativeOpenSpaceM2: null,
-
       partialTheoreticalGfaM2: null,
       partialIndicativeOpenSpaceM2: null,
 
@@ -195,10 +243,13 @@ export function calculateFeasibility(
       hasDraftData: false,
       hasUnknownLegalStatus: false,
 
+      hasVerifiedLegalGfaData: false,
+      hasVerifiedLegalOsrData: false,
+      legalTheoreticalGfaM2: null,
+      legalIndicativeOpenSpaceM2: null,
+
       zones: [],
-      warnings: [
-        'No zoning records are available for this site.',
-      ],
+      warnings: ['No zoning records are available for this site.'],
       calculationNotes: [],
     }
   }
@@ -230,23 +281,22 @@ export function calculateFeasibility(
 
   if (invalidGeometryZones.length > 0) {
     warnings.push(
-      `${invalidGeometryZones.length} zoning record(s) contain invalid area or coverage values. These records are excluded from capacity calculations.`,
+      `${invalidGeometryZones.length} zoning record(s) contain invalid area or coverage values.`,
     )
   }
 
   if (invalidFarZones.length > 0) {
     warnings.push(
-      `${invalidFarZones.length} zoning record(s) contain invalid FAR values. These records are excluded from GFA calculations.`,
+      `${invalidFarZones.length} zoning record(s) contain invalid FAR values.`,
     )
   }
 
   if (invalidOsrZones.length > 0) {
     warnings.push(
-      `${invalidOsrZones.length} zoning record(s) contain invalid OSR values. These records are excluded from OSR calculations.`,
+      `${invalidOsrZones.length} zoning record(s) contain invalid OSR values.`,
     )
   }
 
-  // Only structurally valid records contribute to coverage.
   const validGeometryZones = zoning.filter(
     isValidZoneGeometry,
   )
@@ -265,12 +315,12 @@ export function calculateFeasibility(
 
   if (!isCoverageComplete) {
     warnings.push(
-      `Zoning coverage is ${zoningCoveragePercent}%. Complete, valid zoning coverage is required for whole-site capacity calculations.`,
+      `Zoning coverage is ${zoningCoveragePercent}%. Complete valid coverage is required for whole-site calculations.`,
     )
   }
 
   // --------------------------------------------------
-  // 4A. LEGAL STATUS AND MISSING DATA
+  // 4A. LEGAL STATUS
   // --------------------------------------------------
 
   const hasDraftData = zoning.some(
@@ -291,30 +341,30 @@ export function calculateFeasibility(
 
   if (hasDraftData) {
     warnings.push(
-      'Some zoning records come from a draft plan. Calculations are scenario estimates, not confirmed legal entitlements.',
+      'Draft-plan zoning values are used only for indicative scenario estimates, not legal entitlements.',
     )
   }
 
   if (hasUnknownLegalStatus) {
     warnings.push(
-      'The legal status of one or more zoning records is unknown.',
+      'One or more zoning records have unknown legal status and cannot establish legal development capacity.',
     )
   }
 
   if (hasMissingFar) {
     warnings.push(
-      'One or more zoning records have no FAR value. Their theoretical GFA cannot be calculated.',
+      'One or more zoning records have no FAR value.',
     )
   }
 
   if (hasMissingOsr) {
     warnings.push(
-      'One or more zoning records have no OSR value. Their OSR-derived open-space estimate cannot be calculated.',
+      'One or more zoning records have no OSR value.',
     )
   }
 
   // --------------------------------------------------
-  // 5. ZONE-BY-ZONE CALCULATIONS
+  // 5. ZONE-BY-ZONE INDICATIVE CALCULATIONS
   // --------------------------------------------------
 
   const zones: ZoneFeasibility[] = zoning.map(zone => {
@@ -364,11 +414,8 @@ export function calculateFeasibility(
   })
 
   // --------------------------------------------------
-  // 6. PARTIAL CAPACITY CALCULATIONS
+  // 6. PARTIAL INDICATIVE CAPACITY
   // --------------------------------------------------
-
-  // Invalid geometry records must never contribute to
-  // partial calculations, even if they contain a FAR value.
 
   const zonesWithFar = zoning.filter(
     zone =>
@@ -394,16 +441,16 @@ export function calculateFeasibility(
   )
 
   if (knownFarAreaM2 > siteAreaM2 * 1.001) {
-  warnings.push(
-    'Known FAR area exceeds the site area. Possible overlapping zoning features detected; partial GFA may be overstated.',
-  )
-}
+    warnings.push(
+      'Known FAR area exceeds the site area. Possible overlapping zoning features detected; partial GFA may be overstated.',
+    )
+  }
 
-if (knownOsrAreaM2 > siteAreaM2 * 1.001) {
-  warnings.push(
-    'Known OSR area exceeds the site area. Possible overlapping zoning features detected; partial OSR may be overstated.',
-  )
-}
+  if (knownOsrAreaM2 > siteAreaM2 * 1.001) {
+    warnings.push(
+      'Known OSR area exceeds the site area. Possible overlapping zoning features detected; partial OSR may be overstated.',
+    )
+  }
 
   const partialTheoreticalGfaM2 =
     zonesWithFar.length > 0
@@ -417,18 +464,18 @@ if (knownOsrAreaM2 > siteAreaM2 * 1.001) {
       : null
 
   const partialIndicativeOpenSpaceM2 =
-    zonesWithOsr.length > 0
-      ? roundToTwoDecimals(
-          zonesWithOsr.reduce(
-            (total, zone) =>
-              total +
-              zone.areaM2 *
-                zone.far! *
-                (zone.osrPercent! / 100),
-            0,
-          ),
-        )
-      : null
+  zonesWithOsr.length > 0
+    ? roundToTwoDecimals(
+        zonesWithOsr.reduce(
+          (total, zone) =>
+            total +
+            zone.areaM2 *
+              zone.far! *
+              (zone.osrPercent! / 100),
+          0,
+        ),
+      )
+    : null
 
   const knownFarCoveragePercent = calculateCoverage(
     knownFarAreaM2,
@@ -449,7 +496,7 @@ if (knownOsrAreaM2 > siteAreaM2 * 1.001) {
   )
 
   // --------------------------------------------------
-  // 7. INDEPENDENT WHOLE-SITE READINESS
+  // 7. INDICATIVE WHOLE-SITE READINESS
   // --------------------------------------------------
 
   const allFarValuesAvailable = zoning.every(
@@ -465,15 +512,9 @@ if (knownOsrAreaM2 > siteAreaM2 * 1.001) {
       isValidOsr(zone),
   )
 
-  // GFA requires complete coverage and valid FAR values.
-  // It does NOT require OSR data.
-
   const hasCompleteGfaData =
     isCoverageComplete &&
     allFarValuesAvailable
-
-  // OSR-derived open space requires complete coverage,
-  // valid FAR values AND valid OSR values.
 
   const hasCompleteOsrData =
     isCoverageComplete &&
@@ -490,42 +531,86 @@ if (knownOsrAreaM2 > siteAreaM2 * 1.001) {
       : null
 
   // --------------------------------------------------
-  // 8. CALCULATION EXPLANATIONS
+  // 8. SEPARATE LEGAL-CAPACITY READINESS
+  // --------------------------------------------------
+
+  const allZonesHaveVerifiedSources = zoning.every(
+    zone =>
+      hasVerifiedEffectiveSource(
+        zone.planLegalStatus,
+        zone.source,
+      ),
+  )
+
+  const hasVerifiedLegalGfaData =
+    isCoverageComplete &&
+    allFarValuesAvailable &&
+    allZonesHaveVerifiedSources
+
+  const hasVerifiedLegalOsrData =
+    isCoverageComplete &&
+    allOsrValuesAvailable &&
+    allZonesHaveVerifiedSources
+
+  const legalTheoreticalGfaM2 =
+    hasVerifiedLegalGfaData
+      ? theoreticalGfaM2
+      : null
+
+  const legalIndicativeOpenSpaceM2 =
+    hasVerifiedLegalOsrData
+      ? indicativeOpenSpaceM2
+      : null
+
+  if (!hasVerifiedLegalGfaData) {
+    calculationNotes.push(
+      'Legal GFA capacity is not verified. Draft, unknown or insufficiently sourced zoning data cannot establish legal development rights.',
+    )
+  }
+
+  if (!hasVerifiedLegalOsrData) {
+    calculationNotes.push(
+      'Legal OSR compliance is not verified. The indicative OSR-derived estimate must not be treated as a legal compliance result.',
+    )
+  }
+
+  // --------------------------------------------------
+  // 9. CALCULATION EXPLANATIONS
   // --------------------------------------------------
 
   if (partialTheoreticalGfaM2 !== null) {
     calculationNotes.push(
-      `Partial theoretical GFA: ${partialTheoreticalGfaM2} m², calculated only from zones with valid area and FAR data. These zones account for ${knownFarCoveragePercent}% of the site.`,
+      `Partial indicative GFA: ${partialTheoreticalGfaM2} m², calculated from zones with valid area and FAR data covering ${knownFarCoveragePercent}% of the site.`,
     )
   }
 
   if (partialIndicativeOpenSpaceM2 !== null) {
     calculationNotes.push(
-      `Partial indicative OSR-derived open space: ${partialIndicativeOpenSpaceM2} m², calculated only from zones with valid area, FAR and OSR data. These zones account for ${knownOsrCoveragePercent}% of the site.`,
+      `Partial indicative OSR-derived open space: ${partialIndicativeOpenSpaceM2} m², calculated from zones with valid area, FAR and OSR data covering ${knownOsrCoveragePercent}% of the site.`,
     )
   }
 
   if (unquantifiedFarAreaM2 > 0) {
     calculationNotes.push(
-      `${unquantifiedFarAreaM2} m² of the site is not quantified for GFA because its FAR data is missing, invalid or not covered by valid zoning records.`,
+      `${unquantifiedFarAreaM2} m² of the site is not quantified for GFA because FAR data is missing, invalid or uncovered.`,
     )
   }
 
   if (unquantifiedOsrAreaM2 > 0) {
     calculationNotes.push(
-      `${unquantifiedOsrAreaM2} m² of the site is not quantified for the OSR-derived estimate because its FAR/OSR data is missing, invalid or not covered by valid zoning records.`,
+      `${unquantifiedOsrAreaM2} m² of the site is not quantified for the OSR-derived estimate because FAR or OSR data is missing, invalid or uncovered.`,
     )
   }
 
   if (hasCompleteGfaData && theoreticalGfaM2 !== null) {
     calculationNotes.push(
-      'Whole-site theoretical GFA = sum of each intersecting zone area multiplied by its FAR.',
+      'Indicative whole-site GFA = sum of each intersecting zone area multiplied by its available FAR.',
     )
   }
 
   if (hasCompleteOsrData && indicativeOpenSpaceM2 !== null) {
     calculationNotes.push(
-      'Whole-site indicative OSR-derived open space = sum of each intersecting zone area multiplied by FAR and OSR percentage.',
+      'Indicative whole-site OSR-derived open space = sum of each intersecting zone area multiplied by FAR and OSR percentage.',
     )
   }
 
@@ -534,15 +619,15 @@ if (knownOsrAreaM2 > siteAreaM2 * 1.001) {
   )
 
   calculationNotes.push(
-    'These calculations do not account for setbacks, height restrictions, road-width conditions, bonuses, parking or other building-control requirements.',
+    'These capacity calculations do not account for setbacks, height restrictions, road-width conditions, bonuses, parking or other building-control requirements.',
   )
 
   calculationNotes.push(
-    'Draft-plan calculations must not be interpreted as currently enforceable development rights.',
+    'A complete dataset does not automatically mean that its planning rules are legally effective or applicable.',
   )
 
   // --------------------------------------------------
-  // 9. OVERALL DATA QUALITY STATUS
+  // 10. OVERALL DATA QUALITY STATUS
   // --------------------------------------------------
 
   const hasCompleteCapacity =
@@ -557,7 +642,7 @@ if (knownOsrAreaM2 > siteAreaM2 * 1.001) {
         : 'incomplete'
 
   // --------------------------------------------------
-  // 10. FINAL RESULT
+  // 11. FINAL RESULT
   // --------------------------------------------------
 
   return {
@@ -586,6 +671,11 @@ if (knownOsrAreaM2 > siteAreaM2 * 1.001) {
 
     hasDraftData,
     hasUnknownLegalStatus,
+
+    hasVerifiedLegalGfaData,
+    hasVerifiedLegalOsrData,
+    legalTheoreticalGfaM2,
+    legalIndicativeOpenSpaceM2,
 
     zones,
     warnings,
