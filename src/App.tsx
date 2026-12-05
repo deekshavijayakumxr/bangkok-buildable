@@ -1,3 +1,4 @@
+
 import {
   useCallback,
   useDeferredValue,
@@ -533,7 +534,6 @@ function App() {
           'source-layer': 'building',
           minzoom: 14,
           paint: {
-            // `as never` only silences the strict expression typing; the expression is valid.
             'fill-extrusion-color': [
               'interpolate',
               ['linear'],
@@ -915,18 +915,18 @@ function App() {
           turf.feature(core.geometry, { kind: 'concept', base: p.baseM, top: p.topM, color: glass }),
         )
         for (let i = 0; i < p.floors; i++) {
-  const base = p.baseM + i * f2fM
-  const isRoof = i === p.floors - 1
+          const base = p.baseM + i * f2fM
+          const isRoof = i === p.floors - 1
 
-  features.push(
-    turf.feature(p.polygon.geometry, {
-      kind: 'concept',
-      base,
-      top: base + (isRoof ? slab * 2.4 : slab),
-      color: isRoof ? '#e9e6df' : '#f6f4ee',
-    }),
-  )
-}
+          features.push(
+            turf.feature(p.polygon.geometry, {
+              kind: 'concept',
+              base,
+              top: base + (isRoof ? slab * 2.4 : slab),
+              color: isRoof ? '#e9e6df' : '#f6f4ee',
+            }),
+          )
+        }
       }
     }
     setSource(map, 'massing', turf.featureCollection(features))
@@ -1145,14 +1145,24 @@ function App() {
   ]
 
   const maxGfa = far * siteAreaM2
+
   const limitText =
     volume.limitedBy === 'far'
       ? 'Limited by FAR'
       : volume.limitedBy === 'osr'
         ? 'Limited by open space'
         : volume.limitedBy === 'height'
-          ? 'Limited by height and setbacks'
-          : 'Capped at 40 tiers'
+          ? 'Stopped by modelled height constraint'
+          : 'Model iteration cap reached'
+
+  const volumeLimitDescription =
+    volume.limitedBy === 'far'
+      ? 'The generated stack reached the floor-area allowance calculated from FAR.'
+      : volume.limitedBy === 'osr'
+        ? 'The generated stack reached the floor-area allowance calculated from the open-space ratio.'
+        : volume.limitedBy === 'height'
+          ? 'The generated stack could not continue under the modelled road-distance height assumption and available envelope.'
+          : 'The generated stack reached the calculation iteration cap. This is not a planning limit.'
 
   const buildingLabel = BUILDING_TYPES.find((t) => t.id === buildingType)?.label ?? ''
 
@@ -1457,7 +1467,7 @@ function App() {
                 <tbody>
                   {(
                     [
-                      ['Result', (c: Concept) => (c.status === 'pass' ? 'PASS' : 'FAIL')],
+                      ['Result', (c: Concept) => (c.status === 'pass' ? 'MODEL FIT' : 'MODEL BREACH')],
                       ['Floors', (c: Concept) => String(c.floors)],
                       ['Height', (c: Concept) => `${c.heightM.toFixed(1)} m`],
                       ['Gross floor area', (c: Concept) => `${fmt0(c.gfaM2)} m²`],
@@ -1486,7 +1496,7 @@ function App() {
             <h3>
               <Icon name="cube" size={16} /> Concept options
               <span className="count">
-                {passCount} of {concepts.length} pass
+                {passCount} of {concepts.length} fit modelled checks
               </span>
             </h3>
 
@@ -1505,6 +1515,14 @@ function App() {
                 Only one design type fits this plot. The tower option needs room inside the {highSideM} m
                 high-rise separation (about {fmt0(envHigh?.areaM2 ?? 0)} m² is left here), enough road
                 width for the height rule, and enough FAR headroom.
+              </div>
+            )}
+
+            {concepts.length > 0 && (
+              <div className="note">
+                Model fit means the concept has no failed checks among the constraints currently
+                modelled. It is not legal approval. Some planning inputs and regulatory requirements
+                remain assumed or unverified and require professional review.
               </div>
             )}
 
@@ -1533,7 +1551,7 @@ function App() {
                     </div>
                     <span className={`pill ${c.status}`}>
                       <Icon name={c.status === 'pass' ? 'check' : 'cross'} size={13} />
-                      {c.status === 'pass' ? 'PASS' : 'FAIL'}
+                      {c.status === 'pass' ? 'MODEL FIT' : 'MODEL BREACH'}
                     </span>
                   </div>
                   <div className="thumb-wrap">
@@ -1585,9 +1603,17 @@ function App() {
                 <div><small>Buildable (&lt; 23 m)</small><b>{fmt0(envLow?.areaM2 ?? 0)} m²</b></div>
                 <div><small>Buildable (high-rise)</small><b>{fmt0(envHigh?.areaM2 ?? 0)} m²</b></div>
                 <div><small>Max GFA (FAR)</small><b>{fmt0(maxGfa)} m²</b></div>
-                <div><small>Max height here</small><b>{volume.maxHeightM.toFixed(1)} m</b></div>
+                <div>
+                  <small>Generated massing height</small>
+                  <b>{volume.maxHeightM.toFixed(1)} m</b>
+                </div>
                 <div><small>GFA of volume</small><b>{fmt0(volume.gfaM2)} m²</b></div>
               </div>
+              <p className="fine">{volumeLimitDescription}</p>
+              <p className="fine">
+                This is the height of the generated massing stack, not a confirmed statutory maximum
+                building height. The road-distance height formula is an unverified working assumption.
+              </p>
               {envLow && envLow.status !== 'calculated' && (
                 <div className="note note-error">{envLow.warnings.join(' ')}</div>
               )}
