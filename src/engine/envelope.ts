@@ -1,182 +1,88 @@
-
 import * as turf from '@turf/turf'
-import type { Feature, Polygon, MultiPolygon } from 'geojson'
+import type { Feature, Polygon } from 'geojson'
+import { diff, makeLocal, rect, tidy, type Coord, type PF } from './geo'
 
-export type EnvelopeInput = {
-  plot: Feature<Polygon>
-  coordinates: [number, number][]
-  roadFacingEdge: number | null
-  uniformSetbackM: number
-  roadSetbackM: number
-}
-
-export type EnvelopeStatus =
-  | 'calculated'
-  | 'no_buildable_area'
-  | 'invalid_input'
+export type EnvelopeStatus = 'calculated' | 'no_buildable_area' | 'invalid_input'
 
 export type EnvelopeResult = {
   status: EnvelopeStatus
+  polygon: PF | null
+  areaM2: number
   siteAreaM2: number
-  buildableAreaM2: number
-  excludedAreaM2: number
-  buildablePercentage: number
-  buildablePolygon: Feature<Polygon | MultiPolygon> | null
-  uniformSetbackM: number
-  roadSetbackM: number
   warnings: string[]
 }
 
-function isValidSetback(value: number): boolean {
-  return Number.isFinite(value) && value >= 0
-}
-
-export function calculateBuildableEnvelope(
-  input: EnvelopeInput,
+/**
+ * Subtracts a flat-ended strip along every plot edge, each with its own setback.
+ * edgeSetbacksM[i] is the setback for the edge from coords[i] to coords[i+1].
+ * Strips are extended by their own width past each end so obtuse corners are
+ * cut cleanly; this slightly over-cuts reflex corners, which is conservative.
+ */
+export function calculateEnvelope(
+  plot: Feature<Polygon>,
+  coords: Coord[],
+  edgeSetbacksM: number[],
 ): EnvelopeResult {
-  const {
-    plot,
-    coordinates,
-    roadFacingEdge,
-    uniformSetbackM,
-    roadSetbackM,
-  } = input
-
   const siteAreaM2 = turf.area(plot)
   const warnings: string[] = []
+  const n = coords.length
 
-  const result = (
-    status: EnvelopeStatus,
-    polygon: Feature<Polygon | MultiPolygon> | null,
-  ): EnvelopeResult => {
-    const area = polygon ? turf.area(polygon) : 0
-
-    return {
-      status,
-      siteAreaM2,
-      buildableAreaM2: area,
-      excludedAreaM2: Math.max(0, siteAreaM2 - area),
-      buildablePercentage:
-        siteAreaM2 > 0 ? (area / siteAreaM2) * 100 : 0,
-      buildablePolygon: polygon,
-      uniformSetbackM,
-      roadSetbackM,
-      warnings,
-    }
+  const fail = (status: EnvelopeStatus, message: string): EnvelopeResult => {
+    warnings.push(message)
+    return { status, polygon: null, areaM2: 0, siteAreaM2, warnings }
   }
 
   if (
-    !Number.isFinite(siteAreaM2) ||
-    siteAreaM2 <= 0 ||
-    !isValidSetback(uniformSetbackM) ||
-    !isValidSetback(roadSetbackM) ||
-    coordinates.length < 3
+    n < 3 ||
+    edgeSetbacksM.length !== n ||
+    edgeSetbacksM.some((d) => !Number.isFinite(d) || d < 0)
   ) {
-    warnings.push('Invalid plot geometry or setback values.')
-    return result('invalid_input', null)
+    return fail('invalid_input', 'Invalid plot or setback values.')
   }
 
-  if (
-    roadFacingEdge !== null &&
-    (!Number.isInteger(roadFacingEdge) ||
-      roadFacingEdge < 0 ||
-      roadFacingEdge >= coordinates.length)
-  ) {
-    warnings.push('The selected road-facing edge is invalid.')
-    return result('invalid_input', null)
-  }
+  const local = makeLocal(turf.centroid(plot).geometry.coordinates)
+  let current: PF | null = plot
 
-  // 1. Apply the general setback to the whole plot.
-  let buildablePolygon: Feature<Polygon | MultiPolygon> | null
-
-  if (uniformSetbackM === 0) {
-    buildablePolygon = turf.feature(
-      plot.geometry,
-      plot.properties,
-    ) as Feature<Polygon | MultiPolygon>
-  } else {
-    buildablePolygon = turf.buffer(plot, -uniformSetbackM, {
-      units: 'meters',
-    }) as Feature<Polygon | MultiPolygon> | null
-  }
-
-  if (!buildablePolygon) {
-    warnings.push('The general setback leaves no remaining buildable area.')
-    return result('no_buildable_area', null)
-  }
-
-  // 2. Determine the road-facing edge.
-  // If none is selected, use the longest edge provisionally.
-  let selectedEdge = roadFacingEdge
-
-  if (selectedEdge === null) {
-    let longestLength = -1
-    selectedEdge = 0
-
-    for (let i = 0; i < coordinates.length; i++) {
-      const next = (i + 1) % coordinates.length
-      const edge = turf.lineString([
-        coordinates[i],
-        coordinates[next],
-      ])
-      const edgeLength = turf.length(edge, { units: 'meters' })
-
-      if (edgeLength > longestLength) {
-        longestLength = edgeLength
-        selectedEdge = i
-      }
-    }
-
-    warnings.push(
-      'No road-facing edge was selected. The longest plot edge is being used provisionally.',
-    )
-  }
-
-  // 3. Apply the FULL road setback from the original plot edge.
-  if (roadSetbackM > 0 && selectedEdge !== null) {
-    const next = (selectedEdge + 1) % coordinates.length
-
-    const roadEdge = turf.lineString([
-      coordinates[selectedEdge],
-      coordinates[next],
+  for (let i = 0; i < n && current; i++) {
+    const d = edgeSetbacksM[i]
+    if (d <= 0) continue
+    const [ax, ay] = local.toXY(coords[i])
+    const [bx, by] = local.toXY(coords[(i + 1) % n])
+    const len = Math.hypot(bx - ax, by - ay)
+    if (len < 1e-6) continue
+    const ux = (bx - ax) / len
+    const uy = (by - ay) / len
+    const nx = -uy
+    const ny = ux
+    const strip = rect(local, [
+      [ax - ux * d + nx * d, ay - uy * d + ny * d],
+      [bx + ux * d + nx * d, by + uy * d + ny * d],
+      [bx + ux * d - nx * d, by + uy * d - ny * d],
+      [ax - ux * d - nx * d, ay - uy * d - ny * d],
     ])
-
-    const roadExclusion = turf.buffer(
-      roadEdge,
-      roadSetbackM,
-      { units: 'meters' },
-    )
-
-    if (roadExclusion) {
-      buildablePolygon = turf.difference(
-        turf.featureCollection([
-          buildablePolygon,
-          roadExclusion,
-        ]),
-      ) as Feature<Polygon | MultiPolygon> | null
-    }
+    current = diff(current, strip)
   }
 
-  if (!buildablePolygon) {
-    warnings.push('The applied setbacks leave no remaining buildable area.')
-    return result('no_buildable_area', null)
+  const cleaned = tidy(current)
+  if (!cleaned) {
+    return fail('no_buildable_area', 'The setbacks leave no buildable area on this plot.')
   }
-
-  // 4. Validate and calculate the final area.
-  const finalArea = turf.area(buildablePolygon)
-
-  if (!Number.isFinite(finalArea) || finalArea <= 0) {
-    warnings.push('No valid buildable area remains.')
-    return result('no_buildable_area', null)
+  const areaM2 = turf.area(cleaned)
+  if (!Number.isFinite(areaM2) || areaM2 < 25) {
+    return fail('no_buildable_area', 'The setbacks leave no usable buildable area.')
   }
+  return { status: 'calculated', polygon: cleaned, areaM2, siteAreaM2, warnings }
+}
 
-  warnings.push(
-    'Setback distances are configurable assumptions, not verified Bangkok legal requirements.',
+/** Setback per edge: the road edge gets roadM, every other edge gets sideM (never below minM). */
+export function edgeSetbacks(
+  n: number,
+  roadEdge: number | null,
+  sideM: number,
+  roadM: number,
+  minM = 0,
+): number[] {
+  return Array.from({ length: n }, (_, i) =>
+    Math.max(minM, i === roadEdge ? roadM : sideM),
   )
-
-  warnings.push(
-    'The road-facing setback is approximated using a buffered boundary edge. Verify road frontage and corner conditions before relying on the result.',
-  )
-
-  return result('calculated', buildablePolygon)
 }

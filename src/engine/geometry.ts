@@ -1,4 +1,3 @@
-
 import * as turf from '@turf/turf'
 import type { Feature, Polygon } from 'geojson'
 

@@ -1,22 +1,41 @@
-
-import { useEffect, useRef, useState, type ChangeEvent } from 'react'
+import {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+} from 'react'
 import * as maplibregl from 'maplibre-gl'
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url'
 import * as turf from '@turf/turf'
-import type { Feature, FeatureCollection, Polygon, MultiPolygon } from 'geojson'
-import { toZoningRecords } from './engine/zoning'
-import { calculateFeasibility } from './engine/feasibility'
+import type { Feature, FeatureCollection, GeoJSON, Polygon } from 'geojson'
 import { validatePlotCoordinates } from './engine/geometry'
-import { calculateBuildableEnvelope } from './engine/envelope'
-import { generateConcepts } from './engine/concepts'
-import Scene3D from './Scene3D'
+import { calculateEnvelope, edgeSetbacks } from './engine/envelope'
+import { buildVolume } from './engine/volume'
+import { floorHeightFor, generateConcepts, type Concept } from './engine/concepts'
+import { getRules2013, type BrownZoneCode } from './engine/rules2013'
+import { bufferM, inter, makeLocal, makeRoadFrame, type Coord, type PF } from './engine/geo'
+import {
+  BASIS_LABEL,
+  BUILDING_TYPES,
+  EXTRA_LARGE_M2,
+  FALLBACK_FAR,
+  FALLBACK_OSR,
+  HEIGHT_SLOPE,
+  HIGH_RISE_M,
+  HIGH_RISE_SEPARATION_M,
+  isBuildingType,
+  type Basis,
+  type BuildingType,
+} from './engine/ruleset'
+import ConceptThumb from './ConceptThumb'
+import { Icon } from './Icons'
 import 'maplibre-gl/dist/maplibre-gl.css'
 import './App.css'
 
 maplibregl.setWorkerUrl(workerUrl)
-
-type Coordinate = [number, number]
-type PolygonFeature = Feature<Polygon | MultiPolygon>
 
 type ZoningResult = {
   code: string
@@ -37,200 +56,378 @@ type ArcGISResponse = {
 
 type OverlayStatus = 'loading' | 'loaded' | 'partial' | 'error'
 type ViewMode = '2d' | '3d'
+type Basemap = 'map' | 'satellite'
+type RuleSet = 'law2013' | 'draft'
+type RoadHint = { name: string; cls: string; widthM: number }
 
-const BMA_LAYER_URL =
-  'https://cpudgiapp.bangkok.go.th/arcgis/rest/services/Plan4BKK/Comprehensiveplan4_15day/MapServer/1'
+const BMA_QUERY_URL =
+  'https://cpudgiapp.bangkok.go.th/arcgis/rest/services/Plan4BKK/Comprehensiveplan4_15day/MapServer/1/query'
 
-const BMA_QUERY_URL = `${BMA_LAYER_URL}/query`
+const EMPTY: FeatureCollection = { type: 'FeatureCollection', features: [] }
+const SAMPLE_CENTER: Coord = [100.47294, 13.759074]
+const STORAGE_KEY = 'bangkok-buildable-v3'
 
-const EMPTY_FEATURE_COLLECTION: FeatureCollection = {
-  type: 'FeatureCollection',
-  features: [],
+// The three brown (high-density residential) zones whose FAR and OSR were read from the
+// 2013 Bangkok Comprehensive Plan regulation.
+const BROWN_ZONES: BrownZoneCode[] = ['ย.8', 'ย.9', 'ย.10']
+
+const zoneLabel = (z: BrownZoneCode): string => {
+  const rules = getRules2013(z)
+  const f = rules.find((r) => r.category === 'far')?.value
+  const o = rules.find((r) => r.category === 'osr')?.value
+  return `${z} · FAR ${f} · OSR ${o}%`
+}
+
+const lawSource = (
+  rule: { source: { title: string; provision: string | null } | null } | null,
+): string | undefined =>
+  rule?.source ? `${rule.source.title}, ${rule.source.provision ?? ''}` : undefined
+
+// Rough carriageway widths by OpenMapTiles road class. ASSUMED; the user can override.
+const ROAD_WIDTHS: Record<string, number> = {
+  motorway: 28,
+  trunk: 24,
+  primary: 20,
+  secondary: 16,
+  tertiary: 12,
+  minor: 8,
+  service: 6,
+}
+
+const PRESETS: { id: string; label: string; pts: [number, number][] }[] = [
+  { id: 'sample', label: 'Sample plot (~2,000 m²)', pts: [[-22, -24], [26, -18], [20, 22], [-26, 20]] },
+  { id: 'rect', label: 'Rectangle 30 × 60 m', pts: [[-15, -30], [15, -30], [15, 30], [-15, 30]] },
+  { id: 'l', label: 'L-shaped plot', pts: [[-25, -25], [25, -25], [25, 0], [0, 0], [0, 25], [-25, 25]] },
+  { id: 'u', label: 'U-shaped plot (concave)', pts: [[-30, -20], [30, -20], [30, 25], [12, 25], [12, 0], [-12, 0], [-12, 25], [-30, 25]] },
+  { id: 'tri', label: 'Triangle', pts: [[-30, -20], [30, -20], [0, 35]] },
+  { id: 'trap', label: 'Irregular quadrilateral', pts: [[-30, -25], [28, -20], [18, 28], [-22, 22]] },
+  { id: 'sliver', label: 'Narrow sliver 10 × 90 m', pts: [[-5, -45], [5, -45], [5, 45], [-5, 45]] },
+  { id: 'small', label: 'Tiny plot 12 × 15 m', pts: [[-6, -7.5], [6, -7.5], [6, 7.5], [-6, 7.5]] },
+]
+
+type Saved = Partial<{
+  coordinates: Coord[]
+  plotComplete: boolean
+  roadFacingEdge: number | null
+  roadWidthM: number
+  sideM: number
+  roadM: number
+  highSideM: number
+  buildingType: BuildingType
+  farOverride: number | null
+  osrOverride: number | null
+  ruleSet: RuleSet
+  zone2013: BrownZoneCode
+}>
+
+function loadSaved(): Saved {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (!raw) return {}
+    const d = JSON.parse(raw) as Saved
+    const okCoords =
+      Array.isArray(d.coordinates) &&
+      d.coordinates.every(
+        (c) =>
+          Array.isArray(c) &&
+          c.length === 2 &&
+          Number.isFinite(c[0]) &&
+          Number.isFinite(c[1]),
+      )
+    return {
+      ...d,
+      coordinates: okCoords ? d.coordinates : undefined,
+      buildingType: isBuildingType(d.buildingType) ? d.buildingType : undefined,
+      ruleSet: d.ruleSet === 'draft' ? 'draft' : 'law2013',
+      zone2013: BROWN_ZONES.includes(d.zone2013 as BrownZoneCode) ? d.zone2013 : undefined,
+    }
+  } catch {
+    return {}
+  }
+}
+
+function setSource(map: maplibregl.Map | null, id: string, data: GeoJSON) {
+  const src = map?.getSource(id) as maplibregl.GeoJSONSource | undefined
+  src?.setData(data)
+}
+
+function longestEdge(coords: Coord[]): number {
+  let best = 0
+  let bestLen = -1
+  coords.forEach((c, i) => {
+    const len = turf.distance(c, coords[(i + 1) % coords.length], { units: 'meters' })
+    if (len > bestLen) {
+      bestLen = len
+      best = i
+    }
+  })
+  return best
+}
+
+const toNum = (v: unknown): number | null => {
+  if (v === null || v === undefined || v === '') return null
+  const n = Number(v)
+  return Number.isFinite(n) ? n : null
+}
+
+const fmt0 = (v: number) => Math.round(v).toLocaleString('en-US')
+
+const checkStatus = (c: Concept, id: string): 'pass' | 'fail' | 'note' =>
+  c.checks.find((x) => x.id === id)?.status ?? 'note'
+
+function Tick({ status }: { status: 'pass' | 'fail' | 'note' }) {
+  return (
+    <span className={`tick ${status}`}>
+      <Icon name={status === 'pass' ? 'check' : status === 'fail' ? 'cross' : 'info'} size={12} />
+    </span>
+  )
 }
 
 function App() {
+  const [saved] = useState<Saved>(loadSaved)
+
   const mapContainer = useRef<HTMLDivElement>(null)
   const mapRef = useRef<maplibregl.Map | null>(null)
-  const coordinatesRef = useRef<Coordinate[]>([])
+  const coordsRef = useRef<Coord[]>(saved.coordinates ?? [])
   const drawingRef = useRef(false)
-  const zoningRequestRef = useRef(0)
-  const overlayRequestRef = useRef(0)
+  const completeRef = useRef(false)
+  const dragRef = useRef<number | null>(null)
+  const movedRef = useRef(false)
+  const zoningReqRef = useRef(0)
+  const overlayReqRef = useRef(0)
+  const initRef = useRef(false)
+  const viewRef = useRef<ViewMode>('3d')
+  const appliedViewRef = useRef<ViewMode | null>(null)
 
-  const [viewMode, setViewMode] = useState<ViewMode>('2d')
+  const [viewMode, setViewMode] = useState<ViewMode>('3d')
+  const [basemap, setBasemap] = useState<Basemap>('satellite')
+  const [showCompare, setShowCompare] = useState(false)
   const [isDrawing, setIsDrawing] = useState(false)
-  const [coordinates, setCoordinates] = useState<Coordinate[]>([])
-  const [plotArea, setPlotArea] = useState<number | null>(null)
-  const [perimeter, setPerimeter] = useState<number | null>(null)
-  const [plotComplete, setPlotComplete] = useState(false)
-  const [geometryError, setGeometryError] = useState<string | null>(null)
-
-  const [developmentType, setDevelopmentType] = useState(
-    'Condominium / Residential',
+  const [coordinates, setCoordinates] = useState<Coord[]>(saved.coordinates ?? [])
+  const [plotComplete, setPlotComplete] = useState(
+    Boolean(saved.plotComplete) && (saved.coordinates?.length ?? 0) >= 3,
   )
-  const [selectedConceptId, setSelectedConceptId] = useState('courtyard-block')
-  const [roadFacingEdge, setRoadFacingEdge] = useState<number | null>(null)
-  const [siteCenter, setSiteCenter] = useState<Coordinate | null>(null)
-  const [uniformSetbackM, setUniformSetbackM] = useState(3)
-  const [roadSetbackM, setRoadSetbackM] = useState(6)
+  const [mapLoaded, setMapLoaded] = useState(false)
+
+  const [buildingType, setBuildingType] = useState<BuildingType>(
+    saved.buildingType ?? 'condominium',
+  )
+  const [ruleSet, setRuleSet] = useState<RuleSet>(saved.ruleSet ?? 'law2013')
+  const [zone2013, setZone2013] = useState<BrownZoneCode>(saved.zone2013 ?? 'ย.10')
+  const [selectedConceptId, setSelectedConceptId] = useState('')
+  const [roadFacingEdge, setRoadFacingEdge] = useState<number | null>(
+    saved.roadFacingEdge ?? null,
+  )
+  const [roadWidthM, setRoadWidthM] = useState(saved.roadWidthM ?? 12)
+  const [roadHint, setRoadHint] = useState<RoadHint | null>(null)
+  const [sideM, setSideM] = useState(saved.sideM ?? 3)
+  const [roadM, setRoadM] = useState(saved.roadM ?? 6)
+  const [highSideM, setHighSideM] = useState(Math.max(HIGH_RISE_SEPARATION_M, saved.highSideM ?? HIGH_RISE_SEPARATION_M))
+  const [farOverride, setFarOverride] = useState<number | null>(saved.farOverride ?? null)
+  const [osrOverride, setOsrOverride] = useState<number | null>(saved.osrOverride ?? null)
+
+  const [showSetbacks, setShowSetbacks] = useState(true)
+  const [showVolume, setShowVolume] = useState(true)
+  const [showConcept, setShowConcept] = useState(true)
 
   const [zoningLoading, setZoningLoading] = useState(false)
   const [zoningError, setZoningError] = useState<string | null>(null)
   const [zoningResults, setZoningResults] = useState<ZoningResult[]>([])
-  const [partialGisResult, setPartialGisResult] = useState(false)
+  const [overlayStatus, setOverlayStatus] = useState<OverlayStatus>('loading')
+  const [overlayMessage, setOverlayMessage] = useState('Loading draft zoning layer…')
 
-  const [overlayStatus, setOverlayStatus] =
-    useState<OverlayStatus>('loading')
-  const [overlayMessage, setOverlayMessage] =
-    useState('Loading draft zoning layer…')
+  useEffect(() => {
+    drawingRef.current = isDrawing
+  }, [isDrawing])
+  useEffect(() => {
+    completeRef.current = plotComplete
+  }, [plotComplete])
+  useEffect(() => {
+    viewRef.current = viewMode
+  }, [viewMode])
 
-  const [siteRestored, setSiteRestored] = useState(false)
-  const [mapLoaded, setMapLoaded] = useState(false)
-
-  // Restore the previously saved site.
+  // ---------- persistence ----------
   useEffect(() => {
     try {
-      const saved = localStorage.getItem('bangkok-buildable-site')
+      const data: Saved = {
+        coordinates,
+        plotComplete,
+        roadFacingEdge,
+        roadWidthM,
+        sideM,
+        roadM,
+        highSideM,
+        buildingType,
+        farOverride,
+        osrOverride,
+        ruleSet,
+        zone2013,
+      }
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
+    } catch {
+      /* storage unavailable: ignore */
+    }
+  }, [
+    coordinates,
+    plotComplete,
+    roadFacingEdge,
+    roadWidthM,
+    sideM,
+    roadM,
+    highSideM,
+    buildingType,
+    farOverride,
+    osrOverride,
+    ruleSet,
+    zone2013,
+  ])
 
-      if (saved) {
-        const data = JSON.parse(saved)
+  const fitTo = useCallback((coords: Coord[]) => {
+    const map = mapRef.current
+    if (!map || coords.length < 2) return
+    const [minX, minY, maxX, maxY] = turf.bbox(turf.multiPoint(coords))
+    map.fitBounds(
+      [
+        [minX, minY],
+        [maxX, maxY],
+      ],
+      {
+        padding: { top: 110, bottom: 110, left: 110, right: 110 },
+        maxZoom: 18.5,
+        duration: 700,
+        pitch: viewRef.current === '3d' ? 62 : 0,
+        bearing: viewRef.current === '3d' ? -25 : 0,
+      },
+    )
+  }, [])
 
-        if (Array.isArray(data.coordinates)) {
-          coordinatesRef.current = data.coordinates
-          setCoordinates(data.coordinates)
-          setPlotArea(data.plotArea ?? null)
-          setPerimeter(data.perimeter ?? null)
-          setPlotComplete(data.plotComplete ?? false)
-          setSiteCenter(data.siteCenter ?? null)
-          setRoadFacingEdge(data.roadFacingEdge ?? null)
-          setUniformSetbackM(data.uniformSetbackM ?? 3)
-          setRoadSetbackM(data.roadSetbackM ?? 6)
-          setDevelopmentType(
-            data.developmentType ?? 'Condominium / Residential',
-          )
-          setSelectedConceptId(
-            data.selectedConceptId ?? 'courtyard-block',
-          )
-          setZoningResults(data.zoningResults ?? [])
-          setPartialGisResult(data.partialGisResult ?? false)
+  // ---------- draft-plan zoning lookup for the plot (reference only) ----------
+  const lookupZoning = useCallback(async (polygon: Feature<Polygon>) => {
+    const requestId = ++zoningReqRef.current
+    setZoningLoading(true)
+    try {
+      const rewound = turf.rewind(polygon, { reverse: false }) as Feature<Polygon>
+      const params = new URLSearchParams({
+        where: '1=1',
+        geometry: JSON.stringify({
+          rings: rewound.geometry.coordinates,
+          spatialReference: { wkid: 4326 },
+        }),
+        geometryType: 'esriGeometryPolygon',
+        inSR: '4326',
+        spatialRel: 'esriSpatialRelIntersects',
+        outFields: 'DES_NEW,LP_DESCRIP,LUP_CODE,FAR,OSR,LINK',
+        returnGeometry: 'true',
+        outSR: '4326',
+        geometryPrecision: '6',
+        resultRecordCount: '100',
+        f: 'geojson',
+      })
+      const response = await fetch(`${BMA_QUERY_URL}?${params.toString()}`)
+      if (!response.ok) throw new Error(`GIS service returned HTTP ${response.status}.`)
+      const data = (await response.json()) as ArcGISResponse
+      if (data.error) throw new Error(data.error.message || 'The GIS query failed.')
+      if (requestId !== zoningReqRef.current) return
+
+      const plotArea = turf.area(polygon)
+      const grouped = new Map<string, ZoningResult>()
+
+      for (const feature of data.features ?? []) {
+        if (
+          !feature.geometry ||
+          (feature.geometry.type !== 'Polygon' && feature.geometry.type !== 'MultiPolygon')
+        ) {
+          continue
+        }
+        const p = (feature.properties ?? {}) as Record<string, unknown>
+        const code = String(p.DES_NEW ?? '').trim()
+        const description = String(p.LP_DESCRIP ?? 'Unclassified area')
+        if (code === 'ถนน' || description.trim() === 'ถนน') continue
+
+        const piece = inter(polygon, feature as PF)
+        if (!piece) continue
+        const pieceArea = turf.area(piece)
+        if (!Number.isFinite(pieceArea) || pieceArea <= 0) continue
+
+        const areaCode = String(p.LUP_CODE ?? 'Not provided')
+        const key = `${code}-${areaCode}`
+        const far = toNum(p.FAR)
+        const osr = toNum(p.OSR)
+        const existing = grouped.get(key)
+        if (existing) {
+          existing.area += pieceArea
+          existing.share = Math.min(100, (existing.area / plotArea) * 100)
+          if (existing.far !== far) existing.far = null
+          if (existing.osr !== osr) existing.osr = null
+        } else {
+          grouped.set(key, {
+            code: code || 'Not provided',
+            areaCode,
+            description,
+            area: pieceArea,
+            share: Math.min(100, (pieceArea / plotArea) * 100),
+            far,
+            osr,
+            requirementsLink: p.LINK ? String(p.LINK) : null,
+          })
         }
       }
+
+      const sorted = Array.from(grouped.values()).sort((a, b) => b.area - a.area)
+      setZoningResults(sorted)
+      setZoningError(
+        sorted.length === 0
+          ? 'No draft-plan zoning polygon was returned for this plot.'
+          : data.exceededTransferLimit
+            ? 'The GIS service limited the returned features; coverage may be incomplete.'
+            : null,
+      )
     } catch (error) {
-      console.error('Could not restore saved site:', error)
+      if (requestId !== zoningReqRef.current) return
+      setZoningError(
+        error instanceof Error && error.message.includes('Failed to fetch')
+          ? 'Could not reach the BMA draft-plan GIS service (network or CORS).'
+          : error instanceof Error
+            ? error.message
+            : 'Draft-plan zoning lookup failed.',
+      )
     } finally {
-      setSiteRestored(true)
+      if (requestId === zoningReqRef.current) setZoningLoading(false)
     }
   }, [])
 
-  // Persist site and design inputs.
+  // ---------- map initialisation (once) ----------
   useEffect(() => {
-    if (!siteRestored) return
+    if (!mapContainer.current || mapRef.current) return
 
-    try {
-      localStorage.setItem(
-        'bangkok-buildable-site',
-        JSON.stringify({
-          coordinates,
-          plotArea,
-          perimeter,
-          plotComplete,
-          siteCenter,
-          roadFacingEdge,
-          uniformSetbackM,
-          roadSetbackM,
-          developmentType,
-          selectedConceptId,
-          zoningResults,
-          partialGisResult,
-        }),
-      )
-    } catch (error) {
-      console.error('Could not save site:', error)
-    }
-  }, [
-    siteRestored,
-    coordinates,
-    plotArea,
-    perimeter,
-    plotComplete,
-    siteCenter,
-    roadFacingEdge,
-    uniformSetbackM,
-    roadSetbackM,
-    developmentType,
-    selectedConceptId,
-    zoningResults,
-    partialGisResult,
-  ])
-
-  // Keep the MapLibre canvas correctly sized after returning from 3D.
-  useEffect(() => {
-    if (viewMode !== '2d') return
-
-    const frame = requestAnimationFrame(() => {
-      mapRef.current?.resize()
+    const map = new maplibregl.Map({
+      container: mapContainer.current,
+      style: 'https://tiles.openfreemap.org/styles/liberty',
+      center: SAMPLE_CENTER,
+      zoom: 16,
+      pitch: 0,
+      maxPitch: 75,
     })
+    mapRef.current = map
+    map.addControl(new maplibregl.NavigationControl(), 'top-right')
+    map.addControl(new maplibregl.ScaleControl({ unit: 'metric' }), 'bottom-right')
+    map.doubleClickZoom.disable()
 
-    return () => cancelAnimationFrame(frame)
-  }, [viewMode])
-
-  const updateDraftGeometry = (nextCoordinates: Coordinate[]) => {
-    coordinatesRef.current = nextCoordinates
-    setCoordinates(nextCoordinates)
-
-    const source = mapRef.current?.getSource('plot') as
-      | maplibregl.GeoJSONSource
-      | undefined
-
-    if (nextCoordinates.length < 3) {
-      source?.setData(EMPTY_FEATURE_COLLECTION)
-      setPlotArea(null)
-      setPerimeter(null)
-      setGeometryError(null)
-      return
-    }
-
-    const validation = validatePlotCoordinates(nextCoordinates)
-
-    if (validation.isValid && validation.polygon) {
-      source?.setData(validation.polygon)
-      setPlotArea(validation.areaM2)
-      setPerimeter(validation.perimeterM)
-      setGeometryError(null)
-    } else {
-      source?.setData(EMPTY_FEATURE_COLLECTION)
-      setPlotArea(null)
-      setPerimeter(null)
-      setGeometryError(
-        validation.errors.join(' ') || 'The plot boundary is invalid.',
-      )
-    }
-  }
-
-  // Load draft zoning polygons for the visible map area.
-  useEffect(() => {
-    if (!mapLoaded) return
-
-    const map = mapRef.current
-    if (!map) return
-
-    const loadVisibleZoning = async () => {
-      if (!map.isStyleLoaded() || !map.getSource('zoning-overlay')) return
-
-      const requestId = ++overlayRequestRef.current
-
+    let overlayTimer = 0
+    const loadOverlay = async () => {
+      if (!map.getSource('zoning-overlay')) return
+      const requestId = ++overlayReqRef.current
       setOverlayStatus('loading')
-      setOverlayMessage('Loading zoning polygons for this map area…')
-
+      setOverlayMessage('Loading draft zoning polygons…')
       try {
-        const bounds = map.getBounds()
-
+        const b = map.getBounds()
         const params = new URLSearchParams({
           where: '1=1',
           geometry: JSON.stringify({
-            xmin: bounds.getWest(),
-            ymin: bounds.getSouth(),
-            xmax: bounds.getEast(),
-            ymax: bounds.getNorth(),
+            xmin: b.getWest(),
+            ymin: b.getSouth(),
+            xmax: b.getEast(),
+            ymax: b.getNorth(),
             spatialReference: { wkid: 4326 },
           }),
           geometryType: 'esriGeometryEnvelope',
@@ -244,85 +441,56 @@ function App() {
           returnExceededTransferLimit: 'true',
           f: 'geojson',
         })
-
         const response = await fetch(`${BMA_QUERY_URL}?${params.toString()}`)
         if (!response.ok) throw new Error(`GIS service returned HTTP ${response.status}.`)
-
         const data = (await response.json()) as ArcGISResponse
-        if (data.error) throw new Error(data.error.message || 'The zoning overlay query failed.')
-        if (requestId !== overlayRequestRef.current) return
-
-        const features = (data.features ?? []).filter((feature) => {
-          if (
-            !feature.geometry ||
-            (feature.geometry.type !== 'Polygon' &&
-              feature.geometry.type !== 'MultiPolygon')
-          ) return false
-
-          const properties = feature.properties ?? {}
-          const code = String(properties.DES_NEW ?? '').trim()
-          const description = String(properties.LP_DESCRIP ?? '').trim()
-
-          return code !== 'ถนน' && description !== 'ถนน'
+        if (data.error) throw new Error(data.error.message || 'Overlay query failed.')
+        if (requestId !== overlayReqRef.current) return
+        const features = (data.features ?? []).filter((f) => {
+          if (!f.geometry || (f.geometry.type !== 'Polygon' && f.geometry.type !== 'MultiPolygon')) {
+            return false
+          }
+          const p = f.properties ?? {}
+          return String(p.DES_NEW ?? '').trim() !== 'ถนน' && String(p.LP_DESCRIP ?? '').trim() !== 'ถนน'
         })
-
-        const source = map.getSource('zoning-overlay') as
-          | maplibregl.GeoJSONSource
-          | undefined
-
-        source?.setData({ type: 'FeatureCollection', features })
-
-        if (data.exceededTransferLimit) {
-          setOverlayStatus('partial')
-          setOverlayMessage('Partial overlay: zoom in to load more zoning polygons.')
-        } else {
-          setOverlayStatus('loaded')
-          setOverlayMessage(`${features.length.toLocaleString()} draft zoning features loaded`)
-        }
-      } catch (error) {
-        if (requestId !== overlayRequestRef.current) return
-        console.error('Zoning overlay failed:', error)
-        setOverlayStatus('error')
+        setSource(map, 'zoning-overlay', { type: 'FeatureCollection', features })
+        setOverlayStatus(data.exceededTransferLimit ? 'partial' : 'loaded')
         setOverlayMessage(
-          error instanceof Error ? error.message : 'Could not load the zoning overlay.',
+          data.exceededTransferLimit
+            ? 'Partial draft zoning overlay: zoom in for more'
+            : `${features.length.toLocaleString()} draft zoning polygons (reference only)`,
         )
+      } catch (error) {
+        if (requestId !== overlayReqRef.current) return
+        setOverlayStatus('error')
+        setOverlayMessage(error instanceof Error ? error.message : 'Zoning overlay unavailable')
       }
     }
 
-    if (map.isStyleLoaded() && map.getSource('zoning-overlay')) {
-      void loadVisibleZoning()
-    }
-
-    map.on('moveend', loadVisibleZoning)
-
-    return () => {
-      map.off('moveend', loadVisibleZoning)
-      overlayRequestRef.current++
-    }
-  }, [plotComplete, mapLoaded])
-
-  // Initialize the map once. It stays mounted in both view modes.
-  useEffect(() => {
-    if (!mapContainer.current || mapRef.current) return
-
-    const map = new maplibregl.Map({
-      container: mapContainer.current,
-      style: 'https://tiles.openfreemap.org/styles/liberty',
-      center: [100.5018, 13.7563],
-      zoom: 12,
-      pitch: 0,
-    })
-
-    mapRef.current = map
-    map.addControl(new maplibregl.NavigationControl(), 'top-right')
-    map.doubleClickZoom.disable()
-
     map.on('load', () => {
-      map.addSource('zoning-overlay', {
-        type: 'geojson',
-        data: EMPTY_FEATURE_COLLECTION,
-      })
+      const layers = map.getStyle().layers ?? []
 
+      // Soft directional light so the 3D massing reads as solid volumes.
+      map.setLight({ anchor: 'viewport', color: '#ffffff', intensity: 0.45, position: [1.6, 210, 55] })
+
+      // --- satellite imagery, slotted under the basemap's labels ---
+      map.addSource('satellite', {
+        type: 'raster',
+        tiles: [
+          'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        ],
+        tileSize: 256,
+        maxzoom: 19,
+        attribution: 'Imagery © Esri, Maxar, Earthstar Geographics',
+      })
+      const firstSymbol = layers.find((l) => l.type === 'symbol')?.id
+      map.addLayer(
+        { id: 'satellite', type: 'raster', source: 'satellite', layout: { visibility: 'none' } },
+        firstSymbol,
+      )
+
+      // --- draft zoning overlay (kept faint; reference only) ---
+      map.addSource('zoning-overlay', { type: 'geojson', data: EMPTY })
       map.addLayer({
         id: 'zoning-fill',
         type: 'fill',
@@ -339,1271 +507,1100 @@ function App() {
             'ท', '#c18dba',
             '#c5c5c5',
           ],
-          'fill-opacity': 0.30,
+          'fill-opacity': 0.1,
         },
       })
-
       map.addLayer({
         id: 'zoning-outline',
         type: 'line',
         source: 'zoning-overlay',
-        paint: {
-          'line-color': '#777777',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 10, 0.35, 15, 1, 18, 1.5],
-          'line-opacity': 0.75,
-        },
+        paint: { 'line-color': '#ffffff', 'line-width': 0.7, 'line-opacity': 0.45 },
       })
 
+      // --- real surrounding buildings, extruded from the basemap's own vector tiles ---
+      // Colour ramps with height where OpenStreetMap has one; unmapped buildings default to 9.6 m.
+      for (const l of layers) {
+        if (l.type === 'fill-extrusion') map.setLayoutProperty(l.id, 'visibility', 'none')
+      }
+      const buildingLayer = layers
+        .map((l) => l as unknown as { source?: string; 'source-layer'?: string })
+        .find((l) => l['source-layer'] === 'building' && typeof l.source === 'string')
+      if (buildingLayer?.source) {
+        map.addLayer({
+          id: 'context-3d',
+          type: 'fill-extrusion',
+          source: buildingLayer.source,
+          'source-layer': 'building',
+          minzoom: 14,
+          paint: {
+            // `as never` only silences the strict expression typing; the expression is valid.
+            'fill-extrusion-color': [
+              'interpolate',
+              ['linear'],
+              ['coalesce', ['get', 'render_height'], 9.6],
+              0, '#e6e9ed',
+              30, '#cfd5dd',
+              80, '#aeb8c6',
+              160, '#8794a9',
+            ] as never,
+            'fill-extrusion-height': ['coalesce', ['get', 'render_height'], 9.6],
+            'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0],
+            'fill-extrusion-opacity': 0.94,
+          },
+        })
+      }
+
+      // --- allowed space: setbacks (2D) ---
+      map.addSource('setbacks', { type: 'geojson', data: EMPTY })
       map.addLayer({
-        id: 'zoning-labels',
-        type: 'symbol',
-        source: 'zoning-overlay',
-        minzoom: 13,
-        layout: {
-          'text-field': ['coalesce', ['get', 'LUP_CODE'], ['get', 'DES_NEW']],
-          'text-font': ['Open Sans Regular'],
-          'text-size': ['interpolate', ['linear'], ['zoom'], 13, 9, 17, 12],
-          'text-allow-overlap': false,
-          'text-ignore-placement': false,
-        },
+        id: 'setbacks-fill',
+        type: 'fill',
+        source: 'setbacks',
+        filter: ['==', ['get', 'kind'], 'low'],
+        paint: { 'fill-color': '#22c55e', 'fill-opacity': 0.22 },
+      })
+      map.addLayer({
+        id: 'setbacks-low-line',
+        type: 'line',
+        source: 'setbacks',
+        filter: ['==', ['get', 'kind'], 'low'],
+        paint: { 'line-color': '#4ade80', 'line-width': 2.5 },
+      })
+      map.addLayer({
+        id: 'setbacks-high-line',
+        type: 'line',
+        source: 'setbacks',
+        filter: ['==', ['get', 'kind'], 'high'],
+        paint: { 'line-color': '#fbbf24', 'line-width': 2.5, 'line-dasharray': [2, 2] },
+      })
+
+      // --- allowed volume + concept massing (3D) ---
+      map.addSource('massing', { type: 'geojson', data: EMPTY })
+      map.addLayer({
+        id: 'massing-volume',
+        type: 'fill-extrusion',
+        source: 'massing',
+        filter: ['==', ['get', 'kind'], 'volume'],
         paint: {
-          'text-color': '#303030',
-          'text-halo-color': '#ffffff',
-          'text-halo-width': 1.5,
+          'fill-extrusion-color': '#22c55e',
+          'fill-extrusion-base': ['get', 'base'],
+          'fill-extrusion-height': ['get', 'top'],
+          'fill-extrusion-opacity': 0.24,
+        },
+      })
+      map.addLayer({
+        id: 'massing-concept',
+        type: 'fill-extrusion',
+        source: 'massing',
+        filter: ['==', ['get', 'kind'], 'concept'],
+        paint: {
+          'fill-extrusion-color': ['get', 'color'],
+          'fill-extrusion-base': ['get', 'base'],
+          'fill-extrusion-height': ['get', 'top'],
+          'fill-extrusion-opacity': 0.98,
         },
       })
 
-      map.addSource('plot', {
-        type: 'geojson',
-        data: EMPTY_FEATURE_COLLECTION,
-      })
-
+      // --- plot, road edge, vertices ---
+      map.addSource('plot', { type: 'geojson', data: EMPTY })
       map.addLayer({
         id: 'plot-fill',
         type: 'fill',
         source: 'plot',
-        paint: { 'fill-color': '#a78bfa', 'fill-opacity': 0.22 },
+        paint: { 'fill-color': '#ffffff', 'fill-opacity': 0.12 },
       })
-
       map.addLayer({
         id: 'plot-outline',
         type: 'line',
         source: 'plot',
-        paint: { 'line-color': '#8b5cf6', 'line-width': 3 },
+        paint: { 'line-color': '#ffffff', 'line-width': 3 },
       })
-
-      map.addLayer({
-        id: 'plot-points',
-        type: 'circle',
-        source: 'plot',
-        paint: {
-          'circle-radius': 6,
-          'circle-color': '#ffffff',
-          'circle-stroke-color': '#8b5cf6',
-          'circle-stroke-width': 3,
-        },
-      })
-
-      map.addSource('road-edge', {
-        type: 'geojson',
-        data: EMPTY_FEATURE_COLLECTION,
-      })
-
+      map.addSource('road-edge', { type: 'geojson', data: EMPTY })
       map.addLayer({
         id: 'road-edge-highlight',
         type: 'line',
         source: 'road-edge',
         paint: { 'line-color': '#f59e0b', 'line-width': 6 },
       })
-
-      map.addSource('buildable-envelope', {
-        type: 'geojson',
-        data: EMPTY_FEATURE_COLLECTION,
-      })
-
+      map.addSource('plot-vertices', { type: 'geojson', data: EMPTY })
       map.addLayer({
-        id: 'buildable-envelope-fill',
-        type: 'fill',
-        source: 'buildable-envelope',
-        paint: { 'fill-color': '#22c55e', 'fill-opacity': 0.30 },
+        id: 'plot-vertices',
+        type: 'circle',
+        source: 'plot-vertices',
+        paint: {
+          'circle-radius': 7,
+          'circle-color': '#ffffff',
+          'circle-stroke-color': '#16a34a',
+          'circle-stroke-width': 3,
+        },
       })
 
-      map.addLayer({
-        id: 'buildable-envelope-outline',
-        type: 'line',
-        source: 'buildable-envelope',
-        paint: { 'line-color': '#15803d', 'line-width': 3 },
-      })
-
-      void loadInitialOverlay(map)
+      void loadOverlay()
       setMapLoaded(true)
     })
 
-    map.on('click', (event) => {
-      if (!drawingRef.current) return
-      updateDraftGeometry([
-        ...coordinatesRef.current,
-        [event.lngLat.lng, event.lngLat.lat],
-      ])
+    map.on('moveend', () => {
+      window.clearTimeout(overlayTimer)
+      overlayTimer = window.setTimeout(() => void loadOverlay(), 500)
+    })
+
+    // --- vertex dragging ---
+    map.on('mouseenter', 'plot-vertices', () => {
+      if (!drawingRef.current) map.getCanvas().style.cursor = 'grab'
+    })
+    map.on('mouseleave', 'plot-vertices', () => {
+      if (dragRef.current === null) map.getCanvas().style.cursor = ''
+    })
+    map.on('mousedown', 'plot-vertices', (e) => {
+      if (drawingRef.current) return
+      const idx = Number(e.features?.[0]?.properties?.index)
+      if (!Number.isInteger(idx)) return
+      e.preventDefault()
+      dragRef.current = idx
+      movedRef.current = false
+      map.dragPan.disable()
+      map.getCanvas().style.cursor = 'grabbing'
+    })
+    map.on('mousemove', (e) => {
+      const idx = dragRef.current
+      if (idx === null) return
+      const next = coordsRef.current.slice()
+      next[idx] = [e.lngLat.lng, e.lngLat.lat]
+      movedRef.current = true
+      coordsRef.current = next
+      setCoordinates(next)
+    })
+    map.on('mouseup', () => {
+      if (dragRef.current === null) return
+      dragRef.current = null
+      map.dragPan.enable()
+      map.getCanvas().style.cursor = ''
+    })
+
+    // --- click: add a corner while drawing, otherwise pick the road edge ---
+    map.on('click', (e) => {
+      if (drawingRef.current) {
+        const next: Coord[] = [...coordsRef.current, [e.lngLat.lng, e.lngLat.lat]]
+        coordsRef.current = next
+        setCoordinates(next)
+        return
+      }
+      if (movedRef.current) {
+        movedRef.current = false
+        return
+      }
+      const coords = coordsRef.current
+      if (!completeRef.current || coords.length < 3) return
+      const p = turf.point([e.lngLat.lng, e.lngLat.lat])
+      let best = -1
+      let bestD = Infinity
+      coords.forEach((c, i) => {
+        const d = turf.pointToLineDistance(
+          p,
+          turf.lineString([c, coords[(i + 1) % coords.length]]),
+          { units: 'meters' },
+        )
+        if (d < bestD) {
+          bestD = d
+          best = i
+        }
+      })
+      if (best >= 0 && bestD < 20) setRoadFacingEdge(best)
     })
 
     return () => {
-      overlayRequestRef.current++
-      zoningRequestRef.current++
+      window.clearTimeout(overlayTimer)
+      overlayReqRef.current++
+      zoningReqRef.current++
       map.remove()
       mapRef.current = null
     }
   }, [])
 
-  // Restore saved plot and road frontage after map initialization.
+  // ---------- first load: restore the saved plot, or place the sample plot ----------
+  const placePreset = useCallback(
+    (id: string, center?: Coord) => {
+      const preset = PRESETS.find((p) => p.id === id)
+      const map = mapRef.current
+      if (!preset) return
+      const c: Coord = center ?? (map ? [map.getCenter().lng, map.getCenter().lat] : SAMPLE_CENTER)
+      const local = makeLocal(c)
+      const next = preset.pts.map(([x, y]) => local.toLL(x, y))
+      coordsRef.current = next
+      setCoordinates(next)
+      setIsDrawing(false)
+      setPlotComplete(true)
+      setRoadFacingEdge(null)
+      fitTo(next)
+    },
+    [fitTo],
+  )
+
+  useEffect(() => {
+    if (!mapLoaded || initRef.current) return
+    initRef.current = true
+    if (plotComplete && coordsRef.current.length >= 3) fitTo(coordsRef.current)
+    else placePreset('sample', SAMPLE_CENTER)
+  }, [mapLoaded, plotComplete, fitTo, placePreset])
+
+  // ---------- derived geometry (cheap, immediate) ----------
+  const validation = useMemo(
+    () => (coordinates.length >= 3 ? validatePlotCoordinates(coordinates) : null),
+    [coordinates],
+  )
+  const plotPoly: Feature<Polygon> | null =
+    plotComplete && validation?.isValid ? validation.polygon : null
+  const geometryError = validation && !validation.isValid ? validation.errors.join(' ') : null
+
+  // ---------- heavy pipeline runs on deferred values so dragging stays smooth ----------
+  const dPlot = useDeferredValue(plotPoly)
+  const dCoords = useDeferredValue(coordinates)
+
+  const siteAreaM2 = useMemo(() => (dPlot ? turf.area(dPlot) : 0), [dPlot])
+
+  const effectiveEdge = useMemo(() => {
+    if (!dPlot || dCoords.length < 3) return null
+    if (roadFacingEdge !== null && roadFacingEdge < dCoords.length) return roadFacingEdge
+    return longestEdge(dCoords)
+  }, [dPlot, dCoords, roadFacingEdge])
+
+  const frontageM = useMemo(
+    () =>
+      effectiveEdge === null || dCoords.length < 3
+        ? null
+        : turf.distance(dCoords[effectiveEdge], dCoords[(effectiveEdge + 1) % dCoords.length], {
+            units: 'meters',
+          }),
+    [dCoords, effectiveEdge],
+  )
+
+  const frame = useMemo(
+    () => (effectiveEdge === null ? null : makeRoadFrame(dCoords, effectiveEdge)),
+    [dCoords, effectiveEdge],
+  )
+
+  // ---------- which rules apply: the 2013 plan (in force) or the BMA draft ----------
+  const use2013 = ruleSet === 'law2013'
+  const dominant = zoningResults[0] ?? null
+  const rules2013 = useMemo(() => getRules2013(zone2013), [zone2013])
+  const farRule = rules2013.find((r) => r.category === 'far') ?? null
+  const osrRule = rules2013.find((r) => r.category === 'osr') ?? null
+  const baseFar = use2013 ? (farRule?.value ?? null) : (dominant?.far ?? null)
+  const baseOsr = use2013 ? (osrRule?.value ?? null) : (dominant?.osr ?? null)
+  const far = farOverride ?? baseFar ?? FALLBACK_FAR
+  const osr = osrOverride ?? baseOsr ?? FALLBACK_OSR
+  const farBasis: Basis =
+    farOverride !== null ? 'user' : baseFar !== null ? (use2013 ? 'verified' : 'draft-plan') : 'assumed'
+  const osrBasis: Basis =
+    osrOverride !== null ? 'user' : baseOsr !== null ? (use2013 ? 'verified' : 'draft-plan') : 'assumed'
+  const zoneCode = use2013 ? zone2013 : (dominant?.code ?? '')
+  const f2fM = floorHeightFor(buildingType)
+
+  const envLow = useMemo(
+    () =>
+      dPlot
+        ? calculateEnvelope(dPlot, dCoords, edgeSetbacks(dCoords.length, effectiveEdge, sideM, roadM))
+        : null,
+    [dPlot, dCoords, effectiveEdge, sideM, roadM],
+  )
+  const envHigh = useMemo(
+    () =>
+      dPlot
+        ? calculateEnvelope(
+            dPlot,
+            dCoords,
+            edgeSetbacks(dCoords.length, effectiveEdge, sideM, roadM, highSideM),
+          )
+        : null,
+    [dPlot, dCoords, effectiveEdge, sideM, roadM, highSideM],
+  )
+
+  const volume = useMemo(
+    () =>
+      buildVolume({
+        envLow: envLow?.polygon ?? null,
+        envHigh: envHigh?.polygon ?? null,
+        frame,
+        roadWidthM,
+        maxGfaM2: far * siteAreaM2,
+        siteAreaM2,
+        osrPct: osr,
+        f2fM,
+        highRiseM: HIGH_RISE_M,
+      }),
+    [envLow, envHigh, frame, roadWidthM, far, siteAreaM2, osr, f2fM],
+  )
+
+  const concepts = useMemo(
+    () =>
+      generateConcepts({
+        siteAreaM2,
+        envLow: envLow?.polygon ?? null,
+        envHigh: envHigh?.polygon ?? null,
+        frame,
+        roadWidthM,
+        far,
+        farBasis,
+        osrPct: osr,
+        osrBasis,
+        buildingType,
+        zoneCode,
+        highRiseM: HIGH_RISE_M,
+      }),
+    [siteAreaM2, envLow, envHigh, frame, roadWidthM, far, farBasis, osr, osrBasis, buildingType, zoneCode],
+  )
+
+  const selected = concepts.find((c) => c.id === selectedConceptId) ?? concepts[0] ?? null
+  const passCount = concepts.filter((c) => c.status === 'pass').length
+
+  // ---------- draft-plan lookup, debounced; re-runs whenever the plot changes ----------
+  useEffect(() => {
+    if (!plotPoly) return
+    const timer = window.setTimeout(() => void lookupZoning(plotPoly), 600)
+    return () => window.clearTimeout(timer)
+  }, [plotPoly, lookupZoning])
+
+  // ---------- push state into the map ----------
   useEffect(() => {
     if (!mapLoaded) return
-
     const map = mapRef.current
-    if (!map) return
-
-    const plotSource = map.getSource('plot') as
-      | maplibregl.GeoJSONSource
-      | undefined
-
-    if (!plotSource) return
-
-    if (!plotComplete || coordinates.length < 3) {
-      plotSource.setData(EMPTY_FEATURE_COLLECTION)
-      return
-    }
-
-    const validation = validatePlotCoordinates(coordinates)
-
-    if (!validation.isValid || !validation.polygon) {
-      plotSource.setData(EMPTY_FEATURE_COLLECTION)
-      return
-    }
-
-    plotSource.setData(validation.polygon)
-
-    const roadSource = map.getSource('road-edge') as
-      | maplibregl.GeoJSONSource
-      | undefined
-
-    if (
-      roadSource &&
-      roadFacingEdge !== null &&
-      roadFacingEdge >= 0 &&
-      roadFacingEdge < coordinates.length
-    ) {
-      const nextIndex = (roadFacingEdge + 1) % coordinates.length
-      roadSource.setData(
-        turf.lineString([coordinates[roadFacingEdge], coordinates[nextIndex]]),
-      )
+    if (validation?.isValid && validation.polygon) {
+      setSource(map, 'plot', validation.polygon)
+    } else if (coordinates.length >= 2) {
+      const closed = coordinates.length >= 3 ? [...coordinates, coordinates[0]] : coordinates
+      setSource(map, 'plot', turf.lineString(closed))
     } else {
-      roadSource?.setData(EMPTY_FEATURE_COLLECTION)
+      setSource(map, 'plot', EMPTY)
     }
-
-    const bounds = turf.bbox(validation.polygon)
-    map.resize()
-    map.fitBounds(
-      [[bounds[0], bounds[1]], [bounds[2], bounds[3]]],
-      { padding: 80, maxZoom: 17, duration: 800 },
+    setSource(
+      map,
+      'plot-vertices',
+      turf.featureCollection(coordinates.map((c, index) => turf.point(c, { index }))),
     )
-  }, [mapLoaded, coordinates, plotComplete, roadFacingEdge])
+  }, [mapLoaded, coordinates, validation])
 
   useEffect(() => {
-    drawingRef.current = isDrawing
-  }, [isDrawing])
+    if (!mapLoaded) return
+    const map = mapRef.current
+    const n = dCoords.length
+    if (!dPlot || effectiveEdge === null || n < 3) {
+      setSource(map, 'road-edge', EMPTY)
+      return
+    }
+    setSource(map, 'road-edge', turf.lineString([dCoords[effectiveEdge], dCoords[(effectiveEdge + 1) % n]]))
+  }, [mapLoaded, dPlot, dCoords, effectiveEdge])
 
-  // Initial draft overlay request.
-  const loadInitialOverlay = async (map: maplibregl.Map) => {
-    const requestId = ++overlayRequestRef.current
-    setOverlayStatus('loading')
-    setOverlayMessage('Loading draft zoning layer…')
+  useEffect(() => {
+    if (!mapLoaded) return
+    const map = mapRef.current
+    const features: Feature[] = []
+    if (envLow?.polygon) features.push(turf.feature(envLow.polygon.geometry, { kind: 'low' }))
+    if (envHigh?.polygon) features.push(turf.feature(envHigh.polygon.geometry, { kind: 'high' }))
+    setSource(map, 'setbacks', turf.featureCollection(features))
+  }, [mapLoaded, envLow, envHigh])
 
-    try {
-      const bounds = map.getBounds()
-      const params = new URLSearchParams({
-        where: '1=1',
-        geometry: JSON.stringify({
-          xmin: bounds.getWest(),
-          ymin: bounds.getSouth(),
-          xmax: bounds.getEast(),
-          ymax: bounds.getNorth(),
-          spatialReference: { wkid: 4326 },
-        }),
-        geometryType: 'esriGeometryEnvelope',
-        inSR: '4326',
-        spatialRel: 'esriSpatialRelIntersects',
-        outFields: 'DES_NEW,LP_DESCRIP,LUP_CODE,FAR,OSR',
-        returnGeometry: 'true',
-        outSR: '4326',
-        geometryPrecision: '5',
-        resultRecordCount: '1000',
-        returnExceededTransferLimit: 'true',
-        f: 'geojson',
-      })
-
-      const response = await fetch(`${BMA_QUERY_URL}?${params.toString()}`)
-      if (!response.ok) throw new Error(`GIS service returned HTTP ${response.status}.`)
-
-      const data = (await response.json()) as ArcGISResponse
-      if (data.error) throw new Error(data.error.message || 'The zoning overlay query failed.')
-      if (requestId !== overlayRequestRef.current) return
-
-      const features = (data.features ?? []).filter((feature) => {
-        if (
-          !feature.geometry ||
-          (feature.geometry.type !== 'Polygon' &&
-            feature.geometry.type !== 'MultiPolygon')
-        ) return false
-
-        const properties = feature.properties ?? {}
-        return (
-          String(properties.DES_NEW ?? '').trim() !== 'ถนน' &&
-          String(properties.LP_DESCRIP ?? '').trim() !== 'ถนน'
+  useEffect(() => {
+    if (!mapLoaded) return
+    const map = mapRef.current
+    const features: Feature[] = []
+    for (const t of volume.tiers) {
+      features.push(turf.feature(t.polygon.geometry, { kind: 'volume', base: t.baseM, top: t.topM }))
+    }
+    if (selected) {
+      const slab = Math.min(0.55, f2fM * 0.2)
+      for (const p of selected.parts) {
+        const glass = p.name === 'Tower' ? '#6f93ad' : p.name === 'Podium' ? '#9fb2c0' : '#8aaabf'
+        const core = bufferM(p.polygon, -0.7) ?? p.polygon
+        features.push(
+          turf.feature(core.geometry, { kind: 'concept', base: p.baseM, top: p.topM, color: glass }),
         )
-      })
+        for (let i = 0; i < p.floors; i++) {
+  const base = p.baseM + i * f2fM
+  const isRoof = i === p.floors - 1
 
-      const source = map.getSource('zoning-overlay') as
-        | maplibregl.GeoJSONSource
-        | undefined
-
-      source?.setData({ type: 'FeatureCollection', features })
-
-      if (data.exceededTransferLimit) {
-        setOverlayStatus('partial')
-        setOverlayMessage('Partial overlay: zoom in to load more zoning polygons.')
-      } else {
-        setOverlayStatus('loaded')
-        setOverlayMessage(`${features.length.toLocaleString()} draft zoning features loaded`)
+  features.push(
+    turf.feature(p.polygon.geometry, {
+      kind: 'concept',
+      base,
+      top: base + (isRoof ? slab * 2.4 : slab),
+      color: isRoof ? '#e9e6df' : '#f6f4ee',
+    }),
+  )
+}
       }
-    } catch (error) {
-      if (requestId !== overlayRequestRef.current) return
-      console.error('Initial zoning overlay failed:', error)
-      setOverlayStatus('error')
-      setOverlayMessage(
-        error instanceof Error ? error.message : 'Could not load the zoning overlay.',
-      )
     }
-  }
+    setSource(map, 'massing', turf.featureCollection(features))
+  }, [mapLoaded, volume, selected, f2fM])
 
-  // Query zoning intersections for the selected plot.
-  const lookupZoning = async (polygon: Feature<Polygon>) => {
-    const requestId = ++zoningRequestRef.current
+  useEffect(() => {
+    const map = mapRef.current
+    if (!mapLoaded || !map) return
+    const set = (ids: string[], on: boolean) => {
+      for (const id of ids) {
+        if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', on ? 'visible' : 'none')
+      }
+    }
+    set(['setbacks-fill', 'setbacks-low-line', 'setbacks-high-line'], showSetbacks)
+    set(['massing-volume'], showVolume && viewMode === '3d')
+    set(['massing-concept'], showConcept)
+    if (map.getLayer('massing-concept')) {
+      map.setPaintProperty('massing-concept', 'fill-extrusion-opacity', viewMode === '3d' ? 1 : 0.6)
+    }
+  }, [mapLoaded, showSetbacks, showVolume, showConcept, viewMode])
 
-    setZoningLoading(true)
-    setZoningError(null)
+  useEffect(() => {
+    const map = mapRef.current
+    if (!mapLoaded || !map || !map.getLayer('satellite')) return
+    map.setLayoutProperty('satellite', 'visibility', basemap === 'satellite' ? 'visible' : 'none')
+  }, [mapLoaded, basemap])
+
+  useEffect(() => {
+    const map = mapRef.current
+    if (!mapLoaded || !map) return
+    if (appliedViewRef.current === null) {
+      appliedViewRef.current = viewMode
+      return
+    }
+    if (appliedViewRef.current === viewMode) return
+    appliedViewRef.current = viewMode
+    map.easeTo(
+      viewMode === '3d'
+        ? { pitch: 62, bearing: -25, duration: 900 }
+        : { pitch: 0, bearing: 0, duration: 600 },
+    )
+  }, [mapLoaded, viewMode])
+
+  // ---------- on-map dimension and callout labels ----------
+  useEffect(() => {
+    const map = mapRef.current
+    if (!mapLoaded || !map) return
+    const added: maplibregl.Marker[] = []
+    const add = (at: [number, number], text: string, cls: string, offset: [number, number] = [0, 0]) => {
+      const el = document.createElement('div')
+      el.className = `map-label ${cls}`
+      el.textContent = text
+      added.push(new maplibregl.Marker({ element: el, offset }).setLngLat(at).addTo(map))
+    }
+    if (dPlot) {
+      const n = dCoords.length
+      dCoords.forEach((c, i) => {
+        const d = dCoords[(i + 1) % n]
+        const len = turf.distance(c, d, { units: 'meters' })
+        add([(c[0] + d[0]) / 2, (c[1] + d[1]) / 2], `${len.toFixed(1)} m`, 'dim')
+      })
+    }
+    if (showSetbacks && envLow?.polygon) {
+      const p = turf.pointOnFeature(envLow.polygon).geometry.coordinates
+      add([p[0], p[1]], 'BUILDABLE ENVELOPE', 'env')
+    }
+    if (showConcept && selected && viewMode === '3d') {
+      const top = selected.parts[selected.parts.length - 1]
+      const p = turf.pointOnFeature(top.polygon).geometry.coordinates
+      add([p[0], p[1]], `${selected.heightM.toFixed(0)} m · ${selected.floors} floors`, 'height', [0, -30])
+    }
+    return () => {
+      added.forEach((m) => m.remove())
+    }
+  }, [mapLoaded, dPlot, dCoords, envLow, selected, showSetbacks, showConcept, viewMode])
+
+  // ---------- suggest a road width from the basemap's road class ----------
+  useEffect(() => {
+    const map = mapRef.current
+    if (!mapLoaded || !map || !dPlot || effectiveEdge === null) return
+    const timer = window.setTimeout(() => {
+      try {
+        const n = dCoords.length
+        const a = dCoords[effectiveEdge]
+        const b = dCoords[(effectiveEdge + 1) % n]
+        const mid = map.project([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2])
+        const box: [[number, number], [number, number]] = [
+          [mid.x - 14, mid.y - 14],
+          [mid.x + 14, mid.y + 14],
+        ]
+        for (const f of map.queryRenderedFeatures(box)) {
+          const cls = f.properties?.class
+          if (f.sourceLayer === 'transportation' && typeof cls === 'string' && ROAD_WIDTHS[cls]) {
+            const name = String(f.properties?.name_en ?? f.properties?.name ?? 'Unnamed road')
+            setRoadHint({ name, cls, widthM: ROAD_WIDTHS[cls] })
+            return
+          }
+        }
+        setRoadHint(null)
+      } catch {
+        setRoadHint(null)
+      }
+    }, 700)
+    return () => window.clearTimeout(timer)
+  }, [mapLoaded, dPlot, dCoords, effectiveEdge])
+
+  // ---------- actions ----------
+  const resetDerived = () => {
+    zoningReqRef.current++
+    setRoadFacingEdge(null)
     setZoningResults([])
-    setPartialGisResult(false)
-
-    try {
-      const normalizedPolygon = turf.rewind(polygon, { reverse: false }) as Feature<Polygon>
-
-      const params = new URLSearchParams({
-        where: '1=1',
-        geometry: JSON.stringify({
-          rings: normalizedPolygon.geometry.coordinates,
-          spatialReference: { wkid: 4326 },
-        }),
-        geometryType: 'esriGeometryPolygon',
-        inSR: '4326',
-        spatialRel: 'esriSpatialRelIntersects',
-        outFields: 'DES_NEW,LP_DESCRIP,LUP_CODE,FAR,OSR,LINK',
-        returnGeometry: 'true',
-        outSR: '4326',
-        geometryPrecision: '6',
-        resultRecordCount: '100',
-        f: 'geojson',
-      })
-
-      const response = await fetch(`${BMA_QUERY_URL}?${params.toString()}`)
-      if (!response.ok) throw new Error(`GIS service returned HTTP ${response.status}.`)
-
-      const data = (await response.json()) as ArcGISResponse
-      if (data.error) throw new Error(data.error.message || 'The GIS query failed.')
-      if (requestId !== zoningRequestRef.current) return
-
-      const features = data.features ?? []
-
-      if (features.length === 0) {
-        setZoningResults([])
-        setZoningError('No zoning polygons were returned for this plot. The site may be outside the available draft-plan coverage.')
-        return
-      }
-
-      const plotAreaValue = turf.area(polygon)
-      if (!Number.isFinite(plotAreaValue) || plotAreaValue <= 0) {
-        throw new Error('The selected plot has an invalid area.')
-      }
-
-      const groupedZones = new Map<string, ZoningResult>()
-
-      for (const feature of features) {
-        if (
-          !feature.geometry ||
-          (feature.geometry.type !== 'Polygon' &&
-            feature.geometry.type !== 'MultiPolygon')
-        ) continue
-
-        const properties = (feature.properties ?? {}) as Record<string, unknown>
-        const code = String(properties.DES_NEW ?? '')
-        const description = String(properties.LP_DESCRIP ?? 'Unclassified area')
-
-        if (code.trim() === 'ถนน' || description.trim() === 'ถนน') continue
-
-        const zoneFeature = feature as PolygonFeature
-        let intersection: Feature<Polygon | MultiPolygon> | null = null
-
-        try {
-          intersection = turf.intersect(
-            turf.featureCollection([polygon as PolygonFeature, zoneFeature]),
-          )
-        } catch (error) {
-          console.warn('Could not intersect a zoning feature:', error)
-          continue
-        }
-
-        if (!intersection) continue
-
-        const intersectionArea = turf.area(intersection)
-        if (!Number.isFinite(intersectionArea) || intersectionArea <= 0) continue
-
-        const farValue = properties.FAR
-        const osrValue = properties.OSR
-
-        const parsedFar = farValue !== null && farValue !== undefined && farValue !== ''
-          ? Number(farValue) : null
-        const parsedOsr = osrValue !== null && osrValue !== undefined && osrValue !== ''
-          ? Number(osrValue) : null
-
-        const validFar = parsedFar !== null && Number.isFinite(parsedFar) ? parsedFar : null
-        const validOsr = parsedOsr !== null && Number.isFinite(parsedOsr) ? parsedOsr : null
-
-        const areaCode = String(properties.LUP_CODE ?? 'Not provided')
-        const key = `${code}-${areaCode}`
-        const existing = groupedZones.get(key)
-
-        if (existing) {
-          existing.area += intersectionArea
-          existing.share = (existing.area / plotAreaValue) * 100
-          if (existing.far !== validFar) existing.far = null
-          if (existing.osr !== validOsr) existing.osr = null
-        } else {
-          groupedZones.set(key, {
-            code: code || 'Not provided',
-            areaCode,
-            description,
-            area: intersectionArea,
-            share: (intersectionArea / plotAreaValue) * 100,
-            far: validFar,
-            osr: validOsr,
-            requirementsLink: properties.LINK ? String(properties.LINK) : null,
-          })
-        }
-      }
-
-      const sortedZones = Array.from(groupedZones.values()).sort((a, b) => b.area - a.area)
-      if (requestId !== zoningRequestRef.current) return
-
-      setZoningResults(sortedZones)
-
-      if (data.exceededTransferLimit) {
-        setPartialGisResult(true)
-        setZoningError('The GIS service limited the number of returned features. Zoning coverage may be incomplete.')
-      } else if (sortedZones.length === 0) {
-        setZoningError('The service returned features, but no intersecting land-use polygons could be calculated.')
-      }
-    } catch (error) {
-      if (requestId !== zoningRequestRef.current) return
-      console.error('Zoning lookup failed:', error)
-
-      setZoningError(
-        error instanceof Error
-          ? error.message.includes('Failed to fetch')
-            ? 'The browser could not connect to the BMA GIS service. This may be a cross-origin (CORS) restriction.'
-            : error.message
-          : 'An unexpected error occurred during the zoning lookup.',
-      )
-    } finally {
-      if (requestId === zoningRequestRef.current) setZoningLoading(false)
-    }
+    setZoningError(null)
+    setZoningLoading(false)
+    setRoadHint(null)
   }
 
   const startDrawing = () => {
-    zoningRequestRef.current++
-    coordinatesRef.current = []
+    coordsRef.current = []
     setCoordinates([])
-    setPlotArea(null)
-    setPerimeter(null)
     setPlotComplete(false)
-    setGeometryError(null)
-    setRoadFacingEdge(null)
-    setSiteCenter(null)
-    setZoningLoading(false)
-    setZoningError(null)
-    setZoningResults([])
-    setPartialGisResult(false)
+    resetDerived()
     setIsDrawing(true)
-
-    const plotSource = mapRef.current?.getSource('plot') as maplibregl.GeoJSONSource | undefined
-    plotSource?.setData(EMPTY_FEATURE_COLLECTION)
-
-    const edgeSource = mapRef.current?.getSource('road-edge') as maplibregl.GeoJSONSource | undefined
-    edgeSource?.setData(EMPTY_FEATURE_COLLECTION)
   }
 
-  const undoLastPoint = () => {
-    if (!isDrawing || coordinatesRef.current.length === 0) return
-    updateDraftGeometry(coordinatesRef.current.slice(0, -1))
+  const undoPoint = () => {
+    if (!isDrawing || coordsRef.current.length === 0) return
+    const next = coordsRef.current.slice(0, -1)
+    coordsRef.current = next
+    setCoordinates(next)
   }
 
   const finishDrawing = () => {
-    const validation = validatePlotCoordinates(coordinatesRef.current)
-
-    if (!validation.isValid || !validation.polygon) {
-      setGeometryError(validation.errors.join(' ') || 'The plot boundary is invalid.')
-      setPlotArea(null)
-      setPerimeter(null)
-      setPlotComplete(false)
-      return
-    }
-
-    setGeometryError(null)
-    setPlotArea(validation.areaM2)
-    setPerimeter(validation.perimeterM)
-
-    const polygon = validation.polygon
-    const insidePoint = turf.pointOnFeature(polygon)
-
-    setSiteCenter(insidePoint.geometry.coordinates as Coordinate)
-    setRoadFacingEdge(null)
-
-    const edgeSource = mapRef.current?.getSource('road-edge') as maplibregl.GeoJSONSource | undefined
-    edgeSource?.setData(EMPTY_FEATURE_COLLECTION)
-
+    if (!validation?.isValid) return
     setIsDrawing(false)
     setPlotComplete(true)
-    void lookupZoning(polygon)
+    setRoadFacingEdge(null)
+    fitTo(coordsRef.current)
   }
 
   const clearPlot = () => {
-    zoningRequestRef.current++
+    coordsRef.current = []
+    setCoordinates([])
     setIsDrawing(false)
     setPlotComplete(false)
-    setCoordinates([])
-    coordinatesRef.current = []
-    setPlotArea(null)
-    setPerimeter(null)
-    setGeometryError(null)
-    setRoadFacingEdge(null)
-    setSiteCenter(null)
-    setZoningLoading(false)
-    setZoningError(null)
-    setZoningResults([])
-    setPartialGisResult(false)
-
-    const plotSource = mapRef.current?.getSource('plot') as maplibregl.GeoJSONSource | undefined
-    plotSource?.setData(EMPTY_FEATURE_COLLECTION)
-
-    const edgeSource = mapRef.current?.getSource('road-edge') as maplibregl.GeoJSONSource | undefined
-    edgeSource?.setData(EMPTY_FEATURE_COLLECTION)
+    resetDerived()
   }
 
-  const handleRoadEdgeChange = (event: ChangeEvent<HTMLSelectElement>) => {
-    const value = event.target.value
+  const onEdgeChange = (e: ChangeEvent<HTMLSelectElement>) =>
+    setRoadFacingEdge(e.target.value === '' ? null : Number(e.target.value))
 
-    if (value === '') {
-      setRoadFacingEdge(null)
-      const source = mapRef.current?.getSource('road-edge') as maplibregl.GeoJSONSource | undefined
-      source?.setData(EMPTY_FEATURE_COLLECTION)
-      return
+  const numberSetter =
+    (set: (v: number) => void, min: number) => (e: ChangeEvent<HTMLInputElement>) => {
+      const v = Number(e.target.value)
+      set(Number.isFinite(v) ? Math.max(min, v) : min)
     }
 
-    const edgeIndex = Number(value)
-    if (!Number.isInteger(edgeIndex) || edgeIndex < 0 || edgeIndex >= coordinates.length) return
+  const planSource = 'BMA Comprehensive Plan, 4th revision (draft), GIS layer'
+  const lawNote =
+    'Treated as the plan in force. Its original five-year period was extended; the extension notice is not yet cited here. FAR bonuses (up to +20%) are not applied.'
+  const rules: {
+    label: string
+    value: string
+    basis: Basis
+    source?: string
+    condition?: string
+  }[] = [
+    {
+      label: 'FAR',
+      value: `${far} : 1`,
+      basis: farBasis,
+      source: farBasis === 'verified' ? lawSource(farRule) : farBasis === 'draft-plan' ? planSource : undefined,
+      condition: farBasis === 'verified' ? lawNote : undefined,
+    },
+    {
+      label: 'Open space (OSR)',
+      value: `${osr}% of floor area`,
+      basis: osrBasis,
+      source: osrBasis === 'verified' ? lawSource(osrRule) : osrBasis === 'draft-plan' ? planSource : undefined,
+      condition:
+        osrBasis === 'verified'
+          ? 'Measured against total floor area. At least half of the open space must be planted ground.'
+          : undefined,
+    },
+    { label: 'Road setback (< 23 m)', value: `${roadM} m`, basis: 'user', condition: 'Your input for the road edge of a building under 23 m.' },
+    { label: 'Side / rear setback (< 23 m)', value: `${sideM} m`, basis: 'user' },
+    {
+      label: 'High-rise / extra-large separation',
+      value: `${highSideM} m all round`,
+      basis: 'verified',
+      source: 'Ministerial Regulation No. 33 (B.E. 2535), Cl. 4, as amended',
+      condition: `Applies only to buildings ${HIGH_RISE_M} m or more high, or extra-large (${EXTRA_LARGE_M2.toLocaleString('en-US')} m² or more in total or on one floor): the whole building, from other land and public roads, excluding foundations.`,
+    },
+    {
+      label: 'Max height',
+      value: `${HEIGHT_SLOPE} × (road + distance)`,
+      basis: 'not-verified',
+      condition: 'No applicable height limit is confirmed for this plot. Applied as a working assumption only.',
+    },
+    {
+      label: 'Land use',
+      value: `${BUILDING_TYPES.find((t) => t.id === buildingType)?.label ?? ''}${zoneCode ? ` · zone ${zoneCode}` : ''}`,
+      basis: 'not-verified',
+      condition:
+        "Not verified for this plot. The zone code only gives the broad category; the zone's list of permitted uses has not been checked for this building type.",
+    },
+    ...(use2013 && dominant
+      ? [
+          {
+            label: 'Draft plan at this plot (not law)',
+            value: `${dominant.code} · FAR ${dominant.far ?? '–'} · OSR ${dominant.osr ?? '–'}%`,
+            basis: 'draft-plan' as Basis,
+            condition: 'Shown for comparison only. Draft zone codes do not match the 2013 codes.',
+          },
+        ]
+      : []),
+  ]
 
-    const nextIndex = (edgeIndex + 1) % coordinates.length
-    const edge = turf.lineString([coordinates[edgeIndex], coordinates[nextIndex]])
+  const maxGfa = far * siteAreaM2
+  const limitText =
+    volume.limitedBy === 'far'
+      ? 'Limited by FAR'
+      : volume.limitedBy === 'osr'
+        ? 'Limited by open space'
+        : volume.limitedBy === 'height'
+          ? 'Limited by height and setbacks'
+          : 'Capped at 40 tiers'
 
-    const source = mapRef.current?.getSource('road-edge') as maplibregl.GeoJSONSource | undefined
-    source?.setData(edge)
-    setRoadFacingEdge(edgeIndex)
-  }
-
-  const formatArea = (value: number | null) =>
-    value === null ? '—' : `${(value / 10000).toFixed(4)} ha`
-
-  const formatSquareMeters = (value: number | null) =>
-    value === null || !Number.isFinite(value)
-      ? 'Not available'
-      : `${Math.round(value).toLocaleString()} m²`
-
-  const formatZoneShare = (share: number) => {
-    if (share < 0.01) return `${share.toFixed(6)}%`
-    if (share < 0.1) return `${share.toFixed(4)}%`
-    if (share < 1) return `${share.toFixed(3)}%`
-    return `${share.toFixed(1)}%`
-  }
-
-  const formatZoneArea = (area: number) => {
-    if (area < 0.01) return `${area.toFixed(6)} m²`
-    if (area < 1) return `${area.toFixed(3)} m²`
-    return `${area.toFixed(2)} m²`
-  }
-
-  // Planning feasibility.
-  const zoningRecords = toZoningRecords(zoningResults)
-
-  const feasibility =
-    plotArea !== null && plotArea > 0 && zoningRecords.length > 0
-      ? calculateFeasibility({ siteAreaM2: plotArea, zoning: zoningRecords })
-      : null
-
-  const dominantZone = zoningResults[0] ?? null
-  const zoningCoverage =
-    feasibility?.zoningCoveragePercent ??
-    zoningResults.reduce((total, zone) => total + zone.share, 0)
-
-  const coverageIsCloseToComplete = feasibility?.isCoverageComplete === true
-
-  const hasCompleteGfaData =
-    feasibility !== null &&
-    feasibility.hasCompleteGfaData &&
-    coverageIsCloseToComplete &&
-    !partialGisResult &&
-    !zoningError
-
-  const hasCompleteOsrData =
-    feasibility !== null &&
-    feasibility.hasCompleteOsrData &&
-    coverageIsCloseToComplete &&
-    !partialGisResult &&
-    !zoningError
-
-  const theoreticalGrossFloorArea =
-    hasCompleteGfaData ? feasibility.theoreticalGfaM2 : null
-
-  const minimumOpenSpace =
-    hasCompleteOsrData ? feasibility.indicativeOpenSpaceM2 : null
-
-  const canShowPartialEstimates =
-    feasibility !== null &&
-    !partialGisResult &&
-    !zoningError &&
-    zoningResults.length > 0
-
-  const partialGrossFloorArea =
-    canShowPartialEstimates && !hasCompleteGfaData
-      ? feasibility.partialTheoreticalGfaM2 : null
-
-  const partialOpenSpace =
-    canShowPartialEstimates && !hasCompleteOsrData
-      ? feasibility.partialIndicativeOpenSpaceM2 : null
-
-  const knownFarCoverage =
-    canShowPartialEstimates && !hasCompleteGfaData
-      ? feasibility.knownFarCoveragePercent : null
-
-  const knownOsrCoverage =
-    canShowPartialEstimates && !hasCompleteOsrData
-      ? feasibility.knownOsrCoveragePercent : null
-
-  const unquantifiedFarArea =
-    canShowPartialEstimates && !hasCompleteGfaData
-      ? feasibility.unquantifiedFarAreaM2 : null
-
-  const unquantifiedOsrArea =
-    canShowPartialEstimates && !hasCompleteOsrData
-      ? feasibility.unquantifiedOsrAreaM2 : null
-
-  const farDisplay =
-    dominantZone?.far !== null && dominantZone?.far !== undefined
-      ? `${dominantZone.far}:1` : 'Not provided'
-
-  const osrDisplay =
-    dominantZone?.osr !== null && dominantZone?.osr !== undefined
-      ? `${dominantZone.osr}%` : 'Not provided'
-
-  // Setback-based envelope.
-  const buildableEnvelope =
-    plotComplete && coordinates.length >= 3
-      ? calculateBuildableEnvelope({
-          plot: turf.polygon([[...coordinates, coordinates[0]]]),
-          coordinates,
-          roadFacingEdge,
-          uniformSetbackM,
-          roadSetbackM,
-        })
-      : null
-
-  // Generate concepts from the current envelope.
-  const concepts = generateConcepts({
-    buildablePolygon: buildableEnvelope?.buildablePolygon ?? null,
-    buildableAreaM2: buildableEnvelope?.buildableAreaM2 ?? 0,
-    siteAreaM2: plotArea ?? 0,
-    indicativeMaxGfaM2: theoreticalGrossFloorArea,
-  })
-
-  const selectedConcept =
-    concepts.find((concept) => concept.id === selectedConceptId) ??
-    concepts[0] ??
-    null
-
-  // Convert the selected site's geometries into the types expected by Scene3D.
-  const plotFeature: PolygonFeature | null =
-    plotComplete && coordinates.length >= 3
-      ? validatePlotCoordinates(coordinates).polygon ?? null
-      : null
-
-  const envelopeFeature: PolygonFeature | null =
-    buildableEnvelope?.buildablePolygon ?? null
-
-  const selectedConceptFeature: PolygonFeature | null =
-    selectedConcept?.footprint ?? null
-
-  // The concept height is a visual assumption, not a legal height limit.
-  const conceptualHeightM = selectedConcept
-    ? Math.max(3.2, selectedConcept.floors * 3.2)
-    : 25.6
-
-  useEffect(() => {
-    const source = mapRef.current?.getSource('buildable-envelope') as
-      | maplibregl.GeoJSONSource
-      | undefined
-
-    if (!source) return
-
-    source.setData(buildableEnvelope?.buildablePolygon ?? EMPTY_FEATURE_COLLECTION)
-  }, [buildableEnvelope, mapLoaded])
+  const buildingLabel = BUILDING_TYPES.find((t) => t.id === buildingType)?.label ?? ''
 
   return (
-    <main className="app-shell">
+    <main className="app">
       <header className="topbar">
         <div className="brand">
-          <div className="brand-mark">B</div>
+          <div className="logo">
+            <Icon name="building" size={20} />
+          </div>
           <div>
-            <div className="brand-name">BANGKOK BUILDABLE</div>
-            <div className="brand-subtitle">URBAN FEASIBILITY STUDIO</div>
+            <b>Bangkok Buildable</b>
+            <span>What can I build on this plot?</span>
           </div>
         </div>
-
-        <div className="topbar-right">
-          <span className="location-indicator">
-            <span className="status-dot" />
-            BANGKOK, THAILAND
-          </span>
-          <span className="version-label">BETA · 01</span>
+        <div className="crumbs">
+          <Icon name="pin" size={16} />
+          Bangkok <i>/</i> {zoneCode ? `Zone ${zoneCode}` : 'Plot'}
+        </div>
+        <div className="live">
+          <span className="dot" />
+          LIVE MODEL
         </div>
       </header>
 
-      <section className="workspace">
-        <aside className="sidebar">
-          <div className="section-eyebrow">PROJECT WORKSPACE</div>
-          <h1>Site analysis</h1>
-          <p className="intro">
-            Explore a site, understand its constraints, and evaluate its development potential.
-          </p>
+      <div className="layout">
+        {/* ---------------- LEFT: site and rules ---------------- */}
+        <aside className="panel">
+          <section className="card">
+            <h3>
+              <Icon name="pin" size={16} /> Site &amp; rules
+            </h3>
 
-          <div className="panel-divider" />
-
-          <div className="section-heading">
-            <span>01 / SITE LOCATION</span>
-            <span className="section-tag">BANGKOK</span>
-          </div>
-
-          <div className="location-card">
-            <div className="location-icon">⌖</div>
-            <div>
-              <strong>Bangkok Metropolitan Area</strong>
-              <span>Thailand · Central region</span>
+            <button className="btn btn-primary" onClick={startDrawing} disabled={isDrawing}>
+              {isDrawing ? 'Click the map to add corners…' : '＋ Draw plot boundary'}
+            </button>
+            <div className="btn-row">
+              <button className="btn" onClick={finishDrawing} disabled={!isDrawing || !validation?.isValid}>
+                Finish
+              </button>
+              <button className="btn btn-ghost" onClick={undoPoint} disabled={!isDrawing || coordinates.length === 0}>
+                Undo
+              </button>
+              <button className="btn btn-ghost" onClick={clearPlot} disabled={coordinates.length === 0}>
+                Clear
+              </button>
             </div>
-          </div>
-
-          <div className="panel-divider" />
-
-          <div className="section-heading">
-            <span>02 / PLOT GEOMETRY</span>
-            <span className="section-tag">INTERACTIVE</span>
-          </div>
-
-          <p className="field-description">
-            Draw your site boundary directly on the map. Click to place each corner of the plot.
-          </p>
-
-          <button className="primary-button" onClick={startDrawing} disabled={isDrawing}>
-            {isDrawing ? 'Drawing in progress…' : '＋ Draw plot boundary'}
-          </button>
-
-          {isDrawing && (
-            <div className="drawing-instructions">
-              <span className="status-dot" />
-              Click the map to add plot corners. Add at least three points.
-            </div>
-          )}
-
-          <div className="button-row">
-            <button
-              className="secondary-button"
-              onClick={finishDrawing}
-              disabled={!isDrawing || coordinates.length < 3 || !!geometryError}
+            <select
+              className="field-input"
+              value=""
+              onChange={(e) => {
+                if (e.target.value) placePreset(e.target.value)
+              }}
             >
-              Finish drawing
-            </button>
-            <button className="text-button" onClick={undoLastPoint} disabled={!isDrawing || coordinates.length === 0}>
-              Undo point
-            </button>
-            <button className="text-button" onClick={clearPlot} disabled={coordinates.length === 0}>
-              Clear
-            </button>
-          </div>
+              <option value="">Load example plot…</option>
+              {PRESETS.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+            {geometryError && <div className="note note-error">{geometryError}</div>}
 
-          {geometryError && (
-            <div className="result-placeholder" role="alert">
-              <strong>Invalid plot boundary</strong>
-              <p>{geometryError}</p>
-              <p>Undo the last point or clear the plot and redraw a valid, non-self-intersecting polygon.</p>
+            <div className="kv">
+              <Icon name="pin" />
+              <span>Zone</span>
+              <b>{use2013 ? zone2013 : dominant ? dominant.code : zoningLoading ? 'Looking up…' : '—'}</b>
             </div>
-          )}
-
-          <div className="panel-divider" />
-
-          <div className="section-heading">
-            <span>03 / SITE MEASUREMENTS</span>
-            <span className="section-tag">LIVE</span>
-          </div>
-
-          <div className="metric-grid">
-            <div className="metric-card">
-              <span>LAND AREA</span>
-              <strong>{formatArea(plotArea)}</strong>
-              <small>{plotArea !== null ? `${Math.round(plotArea).toLocaleString()} m²` : 'Draw a plot to calculate'}</small>
+            <div className="kv">
+              <Icon name="ruler" />
+              <span>Plot area</span>
+              <b>{validation?.isValid ? `${fmt0(validation.areaM2 ?? 0)} m²` : '—'}</b>
             </div>
-            <div className="metric-card">
-              <span>PERIMETER</span>
-              <strong>{perimeter !== null ? `${perimeter.toFixed(1)} m` : '—'}</strong>
-              <small>{coordinates.length} boundary points</small>
+            <div className="kv">
+              <Icon name="road" />
+              <span>Road frontage</span>
+              <b>{frontageM !== null ? `${frontageM.toFixed(1)} m` : '—'}</b>
             </div>
-          </div>
+            <div className="kv kv-select">
+              <Icon name="building" />
+              <span>Building type</span>
+            </div>
+            <select
+              className="field-input"
+              value={buildingType}
+              onChange={(e) => {
+                if (isBuildingType(e.target.value)) setBuildingType(e.target.value)
+              }}
+            >
+              {BUILDING_TYPES.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.label}
+                </option>
+              ))}
+            </select>
 
-          <div className="panel-divider" />
-
-          <div className="section-heading">
-            <span>04 / DEVELOPMENT TYPE</span>
-            <span className="section-tag">NEXT</span>
-          </div>
-
-          <select className="development-select" value={developmentType} onChange={(event) => setDevelopmentType(event.target.value)}>
-            <option value="Condominium / Residential">Condominium / Residential</option>
-            <option value="Commercial / Office">Commercial / Office</option>
-            <option value="Retail / Mixed-use">Retail / Mixed-use</option>
-            <option value="Hotel / Hospitality">Hotel / Hospitality</option>
-            <option value="Industrial">Industrial</option>
-          </select>
-
-          {plotComplete && (
-            <>
-              <div className="panel-divider" />
-              <div className="section-heading">
-                <span>05 / ROAD FRONTAGE</span>
-                <span className="section-tag">SITE INPUT</span>
-              </div>
-              <p className="field-description">
-                Select the plot boundary that faces the adjoining road.
-              </p>
-              <select
-                className="development-select"
-                value={roadFacingEdge === null ? '' : roadFacingEdge}
-                onChange={handleRoadEdgeChange}
-              >
-                <option value="">Select road-facing edge</option>
-                {coordinates.map((_, index) => (
-                  <option key={index} value={index}>Edge {index + 1}</option>
-                ))}
-              </select>
-
-              {roadFacingEdge !== null && (
-                <div className="drawing-instructions">
-                  <span className="status-dot" />
-                  Edge {roadFacingEdge + 1} selected as road frontage.
+            <div className="kv kv-select">
+              <Icon name="scale" />
+              <span>Rules to apply</span>
+            </div>
+            <select
+              className="field-input"
+              value={ruleSet}
+              onChange={(e) => setRuleSet(e.target.value === 'draft' ? 'draft' : 'law2013')}
+            >
+              <option value="law2013">2013 plan (in force)</option>
+              <option value="draft">Draft 4th revision (BMA lookup)</option>
+            </select>
+            {use2013 && (
+              <>
+                <label className="field-label">Zone (2013 plan, brown zones)</label>
+                <select
+                  className="field-input"
+                  value={zone2013}
+                  onChange={(e) => {
+                    const v = e.target.value as BrownZoneCode
+                    if (BROWN_ZONES.includes(v)) setZone2013(v)
+                  }}
+                >
+                  {BROWN_ZONES.map((z) => (
+                    <option key={z} value={z}>
+                      {zoneLabel(z)}
+                    </option>
+                  ))}
+                </select>
+                <div className="note">
+                  The live BMA map for the 2013 plan needs an account, so you choose the zone. Check it
+                  on the official zoning map before relying on a result.
                 </div>
-              )}
+              </>
+            )}
 
-              {siteCenter && (
-                <div className="location-card">
-                  <div>
-                    <strong>Point inside selected plot</strong>
-                    <span>{siteCenter[1].toFixed(6)}° N, {siteCenter[0].toFixed(6)}° E</span>
-                  </div>
+            {plotPoly && (
+              <>
+                <div className="kv kv-select">
+                  <Icon name="road" />
+                  <span>Road it faces</span>
                 </div>
-              )}
+                <select className="field-input" value={roadFacingEdge ?? ''} onChange={onEdgeChange}>
+                  <option value="">Auto: longest edge (provisional)</option>
+                  {coordinates.map((c, i) => (
+                    <option key={i} value={i}>
+                      Edge {i + 1} ·{' '}
+                      {turf.distance(c, coordinates[(i + 1) % coordinates.length], { units: 'meters' }).toFixed(1)} m
+                    </option>
+                  ))}
+                </select>
+                {roadFacingEdge === null && (
+                  <div className="note">Click an edge on the map to set the road it faces.</div>
+                )}
+                <label className="field-label">Road width (m)</label>
+                <input
+                  className="field-input"
+                  type="number"
+                  min={3}
+                  step={0.5}
+                  value={roadWidthM}
+                  onChange={numberSetter(setRoadWidthM, 3)}
+                />
+                {roadHint && (
+                  <button className="link-btn" onClick={() => setRoadWidthM(roadHint.widthM)}>
+                    Map shows “{roadHint.name}” ({roadHint.cls}): use ~{roadHint.widthM} m
+                  </button>
+                )}
+              </>
+            )}
+          </section>
 
-              <div className="panel-divider" />
-              <div className="section-heading">
-                <span>06 / SETBACK ASSUMPTIONS</span>
-                <span className="section-tag">SCENARIO INPUT</span>
+          <section className="card">
+            <h3>
+              <Icon name="scale" size={16} /> Regulatory constraints
+            </h3>
+            <div className="rules">
+              {rules.map((r) => (
+                <div className="rule" key={r.label}>
+                  <span>{r.label}</span>
+                  <b>{r.value}</b>
+                  <em className={`badge badge-${r.basis}`}>{BASIS_LABEL[r.basis]}</em>
+                  {r.source && <small>Source: {r.source}</small>}
+                  {r.condition && <small>{r.condition}</small>}
+                </div>
+              ))}
+            </div>
+            {zoningError && (
+              <div className="note">
+                {zoningError}
+                {!use2013 ? ' FAR and OSR use the values in the assumptions panel.' : ''}
               </div>
-              <p className="field-description">
-                Adjustable test values only. These are not verified Bangkok legal requirements.
-              </p>
-              <label className="field-description">General setback (metres)</label>
+            )}
+            {dominant?.requirementsLink && (
+              <a className="link-btn" href={dominant.requirementsLink} target="_blank" rel="noreferrer">
+                Open the draft-plan zone requirements document ↗
+              </a>
+            )}
+            <details className="tune">
+              <summary>Adjust assumptions</summary>
+              <label className="field-label">Setback, sides and rear (m)</label>
+              <input className="field-input" type="number" min={0} step={0.5} value={sideM} onChange={numberSetter(setSideM, 0)} />
+              <label className="field-label">Setback, road edge (m)</label>
+              <input className="field-input" type="number" min={0} step={0.5} value={roadM} onChange={numberSetter(setRoadM, 0)} />
+              <label className="field-label">High-rise / extra-large separation (m, minimum {HIGH_RISE_SEPARATION_M})</label>
+              <input className="field-input" type="number" min={0} step={0.5} value={highSideM} onChange={numberSetter(setHighSideM, HIGH_RISE_SEPARATION_M)} />
+              <label className="field-label">FAR (blank = rule set value)</label>
               <input
-                className="development-select"
+                className="field-input"
                 type="number"
-                min="0"
-                step="0.5"
-                value={uniformSetbackM}
-                onChange={(event) => setUniformSetbackM(Math.max(0, Number(event.target.value)))}
+                min={0}
+                step={0.5}
+                value={farOverride ?? ''}
+                placeholder={String(baseFar ?? FALLBACK_FAR)}
+                onChange={(e) => setFarOverride(e.target.value === '' ? null : Math.max(0, Number(e.target.value)))}
               />
-              <label className="field-description">Road-facing setback (metres)</label>
+              <label className="field-label">OSR % (blank = rule set value)</label>
               <input
-                className="development-select"
+                className="field-input"
                 type="number"
-                min="0"
-                step="0.5"
-                value={roadSetbackM}
-                onChange={(event) => setRoadSetbackM(Math.max(0, Number(event.target.value)))}
+                min={0}
+                step={0.5}
+                value={osrOverride ?? ''}
+                placeholder={String(baseOsr ?? FALLBACK_OSR)}
+                onChange={(e) => setOsrOverride(e.target.value === '' ? null : Math.max(0, Number(e.target.value)))}
               />
-            </>
-          )}
-
-          <p className="disclaimer">
-            Zoning lookup uses BMA draft fourth-revision comprehensive-plan data. It is not confirmation of currently enforceable regulations.
-          </p>
+            </details>
+            <div className="info-box">
+              <Icon name="info" size={16} />
+              <span>
+                {use2013
+                  ? 'FAR and open space come from the 2013 Bangkok plan. Rules badged “Not verified” or “Assumed” are working assumptions, not confirmed law.'
+                  : 'Zone data is from the BMA draft fourth-revision plan, which is not yet law. Rules badged “Not verified” or “Assumed” are working assumptions, not confirmed law.'}
+              </span>
+            </div>
+          </section>
         </aside>
 
-        <section className="map-section">
-          <div className="map-toolbar">
-            <div>
-              <span className="map-eyebrow">SITE EXPLORER</span>
-              <strong>Bangkok, Thailand</strong>
-            </div>
+        {/* ---------------- CENTRE: the 3D site ---------------- */}
+        <section className="stage">
+          <div className="map" ref={mapContainer} />
 
-            <div className="view-switcher" role="group" aria-label="Site view">
-              <button
-                type="button"
-                className={`view-tab ${viewMode === '2d' ? 'active' : ''}`}
-                onClick={() => setViewMode('2d')}
-                aria-pressed={viewMode === '2d'}
-              >
-                2D MAP
-              </button>
-              <button
-                type="button"
-                className={`view-tab ${viewMode === '3d' ? 'active' : ''}`}
-                onClick={() => setViewMode('3d')}
-                aria-pressed={viewMode === '3d'}
-              >
-                3D MODEL
-              </button>
-            </div>
-
-            <div className="map-toolbar-right">
-              <span className="map-live-dot" />
-              <span>{viewMode === '2d' ? 'INTERACTIVE MAP' : 'INTERACTIVE 3D'}</span>
-            </div>
+          <div className="chips">
+            <label className="chip">
+              <input type="checkbox" checked={showSetbacks} onChange={(e) => setShowSetbacks(e.target.checked)} />
+              <i className="sw sw-low" /> Setbacks
+            </label>
+            <label className="chip">
+              <input type="checkbox" checked={showVolume} onChange={(e) => setShowVolume(e.target.checked)} />
+              <i className="sw sw-vol" /> Allowed volume
+            </label>
+            <label className="chip">
+              <input type="checkbox" checked={showConcept} onChange={(e) => setShowConcept(e.target.checked)} />
+              <i className="sw sw-concept" /> Selected design
+            </label>
           </div>
 
-          {/* Keep the map mounted. Hiding it rather than unmounting it preserves MapLibre state. */}
-          <div
-            className="map-container"
-            ref={mapContainer}
-            style={{ display: viewMode === '2d' ? 'block' : 'none' }}
-          />
+          <div className="status">
+            <span className={`overlay-status-dot ${overlayStatus}`} />
+            {isDrawing ? `Drawing · ${coordinates.length} points` : overlayMessage}
+          </div>
 
-          {viewMode === '3d' && (
-            <div className="scene3d-view">
-              <Scene3D
-                plot={plotFeature}
-                envelope={envelopeFeature}
-                concept={selectedConceptFeature}
-                conceptName={selectedConcept?.name ?? 'No concept selected'}
-                conceptualHeightM={conceptualHeightM}
-              />
+          <div className="toolbar">
+            <div className="seg">
+              <button className={`tbtn ${viewMode === '3d' ? 'active' : ''}`} onClick={() => setViewMode('3d')}>
+                <Icon name="cube" size={16} /> 3D
+              </button>
+              <button className={`tbtn ${viewMode === '2d' ? 'active' : ''}`} onClick={() => setViewMode('2d')}>
+                <Icon name="layers" size={16} /> Plan
+              </button>
             </div>
-          )}
+            <div className="seg">
+              <button className={`tbtn ${basemap === 'satellite' ? 'active' : ''}`} onClick={() => setBasemap('satellite')}>
+                Satellite
+              </button>
+              <button className={`tbtn ${basemap === 'map' ? 'active' : ''}`} onClick={() => setBasemap('map')}>
+                Map
+              </button>
+            </div>
+            <button
+              className={`tbtn solo ${showCompare ? 'active' : ''}`}
+              onClick={() => setShowCompare((v) => !v)}
+              disabled={concepts.length === 0}
+            >
+              <Icon name="columns" size={16} /> Compare
+            </button>
+          </div>
 
-          {viewMode === '2d' && (
-            <>
-              <div className="map-legend zoning-map-legend">
-                <div className="legend-row">
-                  <span className="zoning-swatch residential-swatch" />
-                  <span>Residential</span>
-                  <span className="zoning-swatch commercial-swatch" />
-                  <span>Commercial</span>
-                  <span className="zoning-swatch industrial-swatch" />
-                  <span>Industrial</span>
-                </div>
-                <div className="legend-row">
-                  <span className="zoning-swatch agricultural-swatch" />
-                  <span>Agricultural</span>
-                  <span className="zoning-swatch government-swatch" />
-                  <span>Government</span>
-                  <span className="zoning-swatch military-swatch" />
-                  <span>Military</span>
-                </div>
-                <div className="legend-row">
-                  <span className="legend-swatch" />
-                  <span>Selected plot</span>
-                  <span className="road-edge-swatch" />
-                  <span>Road-facing edge</span>
-                  <span className="envelope-legend-swatch" />
-                  <span>Buildable envelope</span>
-                </div>
-                <div className="overlay-status">
-                  <span className={`overlay-status-dot ${overlayStatus}`} />
-                  <span>{overlayMessage}</span>
-                  <span className="draft-overlay-label">DRAFT PLAN</span>
-                </div>
+          {showCompare && concepts.length > 0 && (
+            <div className="compare">
+              <div className="compare-head">
+                <b>Compare options</b>
+                <button className="btn btn-ghost" onClick={() => setShowCompare(false)}>
+                  Close
+                </button>
               </div>
-
-              <div className="map-hint">
-                {isDrawing
-                  ? `DRAWING · ${coordinates.length} POINTS`
-                  : plotComplete
-                    ? 'SITE BOUNDARY SAVED'
-                    : 'SELECT A SITE TO BEGIN'}
-              </div>
-            </>
+              <table>
+                <thead>
+                  <tr>
+                    <th />
+                    {concepts.map((c) => (
+                      <th key={c.id}>{c.name}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {(
+                    [
+                      ['Result', (c: Concept) => (c.status === 'pass' ? 'PASS' : 'FAIL')],
+                      ['Floors', (c: Concept) => String(c.floors)],
+                      ['Height', (c: Concept) => `${c.heightM.toFixed(1)} m`],
+                      ['Gross floor area', (c: Concept) => `${fmt0(c.gfaM2)} m²`],
+                      ['FAR used', (c: Concept) => `${c.farActual.toFixed(2)} / ${far}`],
+                      ['Ground coverage', (c: Concept) => `${c.coveragePct.toFixed(0)}%`],
+                      ['Open space', (c: Concept) => `${fmt0(c.openSpaceM2)} m²`],
+                      ['Net saleable', (c: Concept) => `${fmt0(c.netAreaM2)} m²`],
+                    ] as [string, (c: Concept) => string][]
+                  ).map(([label, fn]) => (
+                    <tr key={label}>
+                      <td>{label}</td>
+                      {concepts.map((c) => (
+                        <td key={c.id}>{fn(c)}</td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </section>
 
-        <aside className="results-panel">
-          <div className="section-eyebrow">FEASIBILITY REPORT</div>
-          <h2>Development<br />potential</h2>
-          <p className="results-intro">
-            Planning metrics and development constraints identified from the selected site.
-          </p>
+        {/* ---------------- RIGHT: concept options ---------------- */}
+        <aside className="panel">
+          <section className="card">
+            <h3>
+              <Icon name="cube" size={16} /> Concept options
+              <span className="count">
+                {passCount} of {concepts.length} pass
+              </span>
+            </h3>
 
-          <div className="panel-divider" />
-
-          <div className="result-item">
-            <span>FAR</span>
-            <strong>{farDisplay}</strong>
-            <small>Floor area ratio · draft plan</small>
-          </div>
-          <div className="result-item">
-            <span>OSR</span>
-            <strong>{osrDisplay}</strong>
-            <small>Open space ratio · draft plan</small>
-          </div>
-          <div className="result-item">
-            <span>MAX. HEIGHT</span>
-            <strong>—</strong>
-            <small>Not available in this GIS layer</small>
-          </div>
-
-          <div className="panel-divider" />
-
-          <div className="section-heading">
-            <span>LAND-USE CLASSIFICATION</span>
-            <span className="section-tag">
-              {zoningLoading ? 'LOADING' : zoningResults.length > 0 ? 'GIS RESULT' : 'AWAITING'}
-            </span>
-          </div>
-
-          {zoningLoading && (
-            <div className="result-placeholder">
-              <strong>Querying BMA planning data…</strong>
-              <p>Checking the drawn polygon against the draft land-use layer.</p>
-            </div>
-          )}
-
-          {zoningError && !zoningLoading && (
-            <div className="result-placeholder">
-              <strong>{zoningResults.length > 0 ? 'Partial zoning result' : 'Zoning lookup unavailable'}</strong>
-              <p>{zoningError}</p>
-            </div>
-          )}
-
-          {!zoningLoading && !zoningError && zoningResults.length === 0 && (
-            <div className="result-placeholder">
-              <div className="result-placeholder-icon">⌂</div>
-              <strong>{plotComplete ? 'No zoning result yet' : 'Awaiting site geometry'}</strong>
-              <p>
-                {plotComplete
-                  ? 'No intersecting land-use classification was found.'
-                  : 'Draw a plot on the map to begin your feasibility analysis.'}
-              </p>
-            </div>
-          )}
-
-          {zoningResults.length > 0 && (
-            <>
-              <div className="result-placeholder">
-                <strong>{dominantZone?.description}</strong>
-                <p>
-                  Zone code: {dominantZone?.code}<br />
-                  Area code: {dominantZone?.areaCode ?? 'Not available'}<br />
-                  Covers {dominantZone ? formatZoneShare(dominantZone.share) : '—'} of the drawn plot.
-                </p>
+            {!plotPoly && (
+              <div className="empty">Draw a plot, or load an example plot, to see what fits.</div>
+            )}
+            {plotPoly && concepts.length === 0 && (
+              <div className="empty">
+                No {buildingLabel.toLowerCase()} design fits. The setbacks, height rule or open-space
+                rule leave too little room. Reduce the setbacks, widen the road, or pick another type.
               </div>
+            )}
 
-              <div className="zone-list">
-                <strong>All intersecting zones</strong>
-                {zoningResults.map((zone, index) => (
-                  <div className="zone-row" key={`${zone.code}-${zone.areaCode}-${index}`}>
-                    <div>
-                      <span>{zone.code} · {zone.areaCode}</span>
-                      <small>{zone.description} · {formatZoneArea(zone.area)}</small>
-                      {zone.share < 0.1 && <small>Small intersection — verify boundary</small>}
-                    </div>
-                    <strong>{formatZoneShare(zone.share)}</strong>
-                  </div>
-                ))}
+            {plotPoly && concepts.length === 1 && (
+              <div className="note">
+                Only one design type fits this plot. The tower option needs room inside the {highSideM} m
+                high-rise separation (about {fmt0(envHigh?.areaM2 ?? 0)} m² is left here), enough road
+                width for the height rule, and enough FAR headroom.
               </div>
+            )}
 
-              <div className="result-item">
-                <span>ZONING COVERAGE</span>
-                <strong>{zoningCoverage.toFixed(4)}%</strong>
-                <small>Sum of returned land-use intersections</small>
-              </div>
-
-              <div className="panel-divider" />
-              <div className="section-heading">
-                <span>LEGAL PLANNING CAPACITY</span>
-                <span className="section-tag">UNVERIFIED</span>
-              </div>
-
-              <div className="result-item">
-                <span>LEGAL GFA ENTITLEMENT</span>
-                <strong>{formatSquareMeters(feasibility?.legalTheoreticalGfaM2 ?? null)}</strong>
-                <small>Requires verified, effective regulations applicable to this site.</small>
-              </div>
-              <div className="result-item">
-                <span>LEGAL OSR REQUIREMENT</span>
-                <strong>{formatSquareMeters(feasibility?.legalIndicativeOpenSpaceM2 ?? null)}</strong>
-                <small>Not confirmed against the applicable legal planning framework.</small>
-              </div>
-
-              <p className="disclaimer">
-                The current GIS source represents draft fourth-revision planning data. It is not used to establish legal development entitlements.
-              </p>
-
-              <div className="panel-divider" />
-              <div className="section-heading">
-                <span>INDICATIVE SITE CAPACITY</span>
-                <span className="section-tag">DRAFT DATA ONLY</span>
-              </div>
-
-              <div className="result-item">
-                <span>WHOLE-SITE THEORETICAL GFA</span>
-                <strong>{formatSquareMeters(theoreticalGrossFloorArea)}</strong>
-                <small>
-                  {hasCompleteGfaData
-                    ? 'Calculated from complete zoning coverage and valid FAR values.'
-                    : 'Requires complete zoning coverage and valid FAR data for every intersecting zone.'}
-                </small>
-              </div>
-              <div className="result-item">
-                <span>WHOLE-SITE OSR-BASED OPEN SPACE</span>
-                <strong>{formatSquareMeters(minimumOpenSpace)}</strong>
-                <small>
-                  {hasCompleteOsrData
-                    ? 'Indicative calculation using the FAR and OSR of every intersecting zone.'
-                    : 'Requires complete zoning coverage and valid FAR and OSR data for every intersecting zone.'}
-                </small>
-              </div>
-
-              {(!hasCompleteGfaData || !hasCompleteOsrData) && canShowPartialEstimates && (
-                <>
-                  <div className="panel-divider" />
-                  <div className="section-heading">
-                    <span>PARTIAL CAPACITY ESTIMATE</span>
-                    <span className="section-tag">KNOWN DATA ONLY</span>
-                  </div>
-                  <div className="result-placeholder">
-                    <strong>Partial calculations only</strong>
-                    <p>These estimates use only zones with valid area and planning values. They do not represent whole-site capacity.</p>
-                  </div>
-
-                  {!hasCompleteGfaData && (
-                    <>
-                      <div className="result-item">
-                        <span>PARTIAL THEORETICAL GFA</span>
-                        <strong>{formatSquareMeters(partialGrossFloorArea)}</strong>
-                        <small>Calculated only from zones with valid FAR data.</small>
-                      </div>
-                      <div className="result-item">
-                        <span>KNOWN FAR COVERAGE</span>
-                        <strong>{knownFarCoverage?.toFixed(2)}%</strong>
-                        <small>{formatSquareMeters(feasibility?.knownFarAreaM2 ?? null)} of the site has usable FAR data.</small>
-                      </div>
-                      <div className="result-item">
-                        <span>UNQUANTIFIED FAR AREA</span>
-                        <strong>{formatSquareMeters(unquantifiedFarArea)}</strong>
-                        <small>Area without usable FAR information.</small>
-                      </div>
-                    </>
-                  )}
-
-                  {!hasCompleteOsrData && (
-                    <>
-                      <div className="result-item">
-                        <span>PARTIAL OSR-DERIVED OPEN SPACE</span>
-                        <strong>{formatSquareMeters(partialOpenSpace)}</strong>
-                        <small>Indicative estimate for zones with valid FAR and OSR data.</small>
-                      </div>
-                      <div className="result-item">
-                        <span>KNOWN OSR COVERAGE</span>
-                        <strong>{knownOsrCoverage?.toFixed(2)}%</strong>
-                        <small>{formatSquareMeters(feasibility?.knownOsrAreaM2 ?? null)} of the site has usable FAR and OSR data.</small>
-                      </div>
-                      <div className="result-item">
-                        <span>UNQUANTIFIED OSR AREA</span>
-                        <strong>{formatSquareMeters(unquantifiedOsrArea)}</strong>
-                        <small>Area without usable FAR or OSR information.</small>
-                      </div>
-                    </>
-                  )}
-
-                  <p className="disclaimer">
-                    Partial estimates are not whole-site entitlements. Missing values are not assumed to be zero. OSR-derived figures require verification.
-                  </p>
-                </>
-              )}
-
-              {(!hasCompleteGfaData || !hasCompleteOsrData) && !canShowPartialEstimates && (
-                <div className="result-placeholder">
-                  <strong>Capacity calculation incomplete</strong>
-                  <p>Complete zoning coverage and valid planning data are required. Partial estimates are hidden because the GIS result is incomplete or the zoning lookup failed.</p>
-                </div>
-              )}
-
-              {feasibility?.warnings.map((warning, index) => (
-                <div className="result-placeholder" key={index}>
-                  <strong>Data-quality warning</strong>
-                  <p>{warning}</p>
-                </div>
-              ))}
-
-              <p className="disclaimer">
-                Indicative calculations only. A plot crossing multiple zones requires further regulatory interpretation. These figures do not account for setbacks, height limits, road-width restrictions, bonuses or other conditions.
-              </p>
-            </>
-          )}
-
-          {buildableEnvelope && (
-            <>
-              <div className="panel-divider" />
-              <div className="section-heading">
-                <span>BUILDABLE ENVELOPE</span>
-                <span className="section-tag">SCENARIO</span>
-              </div>
-              <div className="result-item">
-                <span>BUILDABLE AREA</span>
-                <strong>{formatSquareMeters(buildableEnvelope.buildableAreaM2)}</strong>
-                <small>Area remaining after assumed setbacks</small>
-              </div>
-              <div className="result-item">
-                <span>EXCLUDED AREA</span>
-                <strong>{formatSquareMeters(buildableEnvelope.excludedAreaM2)}</strong>
-              </div>
-              <div className="result-item">
-                <span>BUILDABLE SITE SHARE</span>
-                <strong>{buildableEnvelope.buildablePercentage.toFixed(1)}%</strong>
-              </div>
-              {buildableEnvelope.warnings.map((warning, index) => (
-                <div className="result-placeholder" key={index}>
-                  <strong>Assumption / data warning</strong>
-                  <p>{warning}</p>
-                </div>
-              ))}
-            </>
-          )}
-
-          <div className="panel-divider" />
-          <div className="section-heading">
-            <span>07 / DESIGN CONCEPTS</span>
-            <span className="section-tag">{concepts.length > 0 ? 'GENERATED' : 'AWAITING'}</span>
-          </div>
-
-          {concepts.length === 0 ? (
-            <div className="result-placeholder">
-              <strong>Concepts not available</strong>
-              <p>Complete a valid plot boundary and generate a buildable envelope before exploring concepts.</p>
-            </div>
-          ) : (
-            <>
-              <p className="field-description">
-                Explore preliminary building-massing strategies generated from the available buildable area.
-              </p>
-
-              {concepts.map((concept, index) => (
-                <button
-                  key={concept.id}
-                  type="button"
-                  onClick={() => setSelectedConceptId(concept.id)}
-                  style={{
-                    width: '100%',
-                    textAlign: 'left',
-                    padding: '16px',
-                    marginBottom: '12px',
-                    borderRadius: '8px',
-                    border: selectedConcept?.id === concept.id ? '2px solid #8b5cf6' : '1px solid #d6d3d1',
-                    background: selectedConcept?.id === concept.id ? 'rgba(139, 92, 246, 0.07)' : 'transparent',
-                    cursor: 'pointer',
-                    color: 'inherit',
-                  }}
+            {concepts.map((c, i) => {
+              const isSel = selected?.id === c.id
+              const rows: { label: string; value: string; id: string }[] = [
+                { label: 'FAR', value: `${c.farActual.toFixed(2)} / ${far}`, id: 'far' },
+                { label: 'Setbacks', value: checkStatus(c, 'setbacks') === 'pass' ? 'OK' : 'Breach', id: 'setbacks' },
+                {
+                  label: 'Open space',
+                  value: `${siteAreaM2 > 0 ? ((c.openSpaceM2 / siteAreaM2) * 100).toFixed(0) : 0}% of plot`,
+                  id: 'osr',
+                },
+                { label: 'Height', value: `${c.heightM.toFixed(1)} m`, id: 'height' },
+              ]
+              return (
+                <article
+                  key={c.id}
+                  className={`concept ${isSel ? 'selected' : ''}`}
+                  onClick={() => setSelectedConceptId(c.id)}
                 >
-                  <span style={{ display: 'block', fontSize: '10px', letterSpacing: '1px', marginBottom: '8px', opacity: 0.65 }}>
-                    CONCEPT 0{index + 1}
-                  </span>
-                  <strong style={{ display: 'block', fontSize: '15px', marginBottom: '6px' }}>
-                    {concept.name}
-                  </strong>
-                  <span style={{ display: 'block', fontSize: '12px', lineHeight: 1.5, opacity: 0.7 }}>
-                    {concept.description}
-                  </span>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginTop: '14px' }}>
-                    <span><small>FLOORS</small><strong style={{ display: 'block' }}>{concept.floors}</strong></span>
-                    <span><small>GROSS FLOOR AREA</small><strong style={{ display: 'block' }}>{Math.round(concept.grossFloorAreaM2).toLocaleString()} m²</strong></span>
-                    <span><small>FOOTPRINT</small><strong style={{ display: 'block' }}>{Math.round(concept.footprintAreaM2).toLocaleString()} m²</strong></span>
-                    <span><small>SITE COVERAGE</small><strong style={{ display: 'block' }}>{concept.siteCoveragePercent.toFixed(1)}%</strong></span>
-                  </div>
-                  <span style={{ display: 'block', marginTop: '12px', fontSize: '10px', letterSpacing: '0.8px', fontWeight: 700 }}>
-                    {selectedConcept?.id === concept.id ? '✓ SELECTED' : 'SELECT CONCEPT'}
-                  </span>
-                </button>
-              ))}
-
-              {selectedConcept && (
-                <>
-                  <div className="panel-divider" />
-                  <div className="section-heading">
-                    <span>CONCEPT VALIDATION</span>
-                    <span className="section-tag">{selectedConcept.validation.status.toUpperCase()}</span>
-                  </div>
-                  <div className="result-item">
-                    <span>SELECTED DESIGN</span>
-                    <strong>{selectedConcept.name}</strong>
-                  </div>
-                  {selectedConcept.validation.checks.map((check, index) => (
-                    <div className="result-placeholder" key={`${check.name}-${index}`}>
-                      <strong>
-                        {check.status === 'pass' ? '✓ ' : check.status === 'fail' ? '✕ ' : '⚠ '}
-                        {check.name}
-                      </strong>
-                      <p>{check.detail}</p>
+                  <div className="concept-head">
+                    <div>
+                      <small>Option {String.fromCharCode(65 + i)}</small>
+                      <b>{c.name}</b>
                     </div>
-                  ))}
-                  <p className="disclaimer">
-                    Conceptual massing only. Floor counts and building footprints are design assumptions, not verified planning permissions. Height, fire access, parking and other requirements need further validation.
-                  </p>
-                </>
-              )}
-            </>
-          )}
+                    <span className={`pill ${c.status}`}>
+                      <Icon name={c.status === 'pass' ? 'check' : 'cross'} size={13} />
+                      {c.status === 'pass' ? 'PASS' : 'FAIL'}
+                    </span>
+                  </div>
+                  <div className="thumb-wrap">
+                    <ConceptThumb concept={c} plot={dPlot} env={envLow?.polygon ?? null} />
+                  </div>
+                  <p className="concept-desc">{c.description}</p>
+                  <div className="headline">
+                    {rows.map((r) => (
+                      <div className="hl-row" key={r.id}>
+                        <Tick status={checkStatus(c, r.id)} />
+                        <span>{r.label}</span>
+                        <b>{r.value}</b>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="mini-stats">
+                    <div><small>Floors</small><b>{c.floors}</b></div>
+                    <div><small>GFA</small><b>{fmt0(c.gfaM2)} m²</b></div>
+                    <div><small>Net</small><b>{fmt0(c.netAreaM2)} m²</b></div>
+                  </div>
+                  <details className="full" onClick={(e) => e.stopPropagation()}>
+                    <summary>Full checklist</summary>
+                    {c.checks.map((ch) => (
+                      <div className="check-row" key={ch.id} title={ch.detail}>
+                        <Tick status={ch.status} />
+                        <div>
+                          <b>{ch.name}</b>
+                          <span>
+                            {ch.value} · {ch.limit}
+                          </span>
+                        </div>
+                        <em className={`badge badge-${ch.basis}`}>{BASIS_LABEL[ch.basis]}</em>
+                      </div>
+                    ))}
+                  </details>
+                </article>
+              )
+            })}
+          </section>
 
-          <div className="panel-divider" />
-          <div className="result-item">
-            <span>SELECTED DEVELOPMENT</span>
-            <strong className="development-result">{developmentType}</strong>
-            <small>User-selected project type</small>
-          </div>
-          <div className="report-footer">
-            <span>DATA-DRIVEN DESIGN</span>
-            <span>BB / 001</span>
-          </div>
+          {plotPoly && (
+            <section className="card">
+              <h3>
+                <Icon name="layers" size={16} /> Allowed space
+                <span className="count">{limitText}</span>
+              </h3>
+              <div className="stats">
+                <div><small>Plot</small><b>{fmt0(siteAreaM2)} m²</b></div>
+                <div><small>Buildable (&lt; 23 m)</small><b>{fmt0(envLow?.areaM2 ?? 0)} m²</b></div>
+                <div><small>Buildable (high-rise)</small><b>{fmt0(envHigh?.areaM2 ?? 0)} m²</b></div>
+                <div><small>Max GFA (FAR)</small><b>{fmt0(maxGfa)} m²</b></div>
+                <div><small>Max height here</small><b>{volume.maxHeightM.toFixed(1)} m</b></div>
+                <div><small>GFA of volume</small><b>{fmt0(volume.gfaM2)} m²</b></div>
+              </div>
+              {envLow && envLow.status !== 'calculated' && (
+                <div className="note note-error">{envLow.warnings.join(' ')}</div>
+              )}
+              <p className="fine">
+                Concept massing only. Parking, fire access, structure and bonuses are not modelled.
+                Surrounding buildings use OpenStreetMap heights where they are mapped and a 9.6 m
+                default elsewhere, so many Bangkok blocks look the same height. Their colour darkens
+                with height.
+              </p>
+            </section>
+          )}
         </aside>
-      </section>
+      </div>
     </main>
   )
 }
